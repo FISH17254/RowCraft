@@ -1,0 +1,31 @@
+# Rust build artifacts
+/target/
+/src-tauri/target/
+**/*.rs.bk
+*.pdb
+
+# Node / Vite dependencies & compiled web assets
+/node_modules/
+/dist-ui/
+/ui/dist/
+
+# Auto-generated Windows GNU toolchain helper binaries (auto-created by build.ps1)
+/src-tauri/.tools/*.exe
+
+# Local databases & runtime configs
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+.rowcraft/
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.log
+*.tmp

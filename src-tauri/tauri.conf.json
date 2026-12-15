@@ -1,0 +1,18 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "productName": "RowCraft",
+  "version": "2.0.0",
+  "identifier": "com.rowcraft.studio",
+  "build": {
+    "frontendDist": "../dist-ui"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": false
+  }
+}
