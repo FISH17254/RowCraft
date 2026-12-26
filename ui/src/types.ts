@@ -1,4 +1,5 @@
 export type DbKind = "Postgres" | "MySql" | "Sqlite" | "Redis";
+export type TlsMode = "Disable" | "Prefer" | "Require" | "VerifyCa" | "VerifyFull";
 export type ThemeMode = "Light" | "Dark";
 export type SearchMode = "Exact" | "Fuzzy";
 export type CellHAlign = "Auto" | "Left" | "Center" | "Right";
@@ -77,6 +78,9 @@ export interface ConnectionConfig {
   group: string;
   read_only: boolean;
   color_tag: string;
+  tls_mode?: TlsMode;
+  tls_ca_cert?: string;
+  tls_accept_invalid_certs?: boolean;
   ssh_enabled: boolean;
   ssh_host: string;
   ssh_port: number;
@@ -194,26 +198,42 @@ export interface TableSchemaDetail {
   auto_inc_step: number | null;
 }
 
-/** Mirrors Rust `enum CellValue { Null, Text(String) }` serde representation */
-export type CellValue = "Null" | { Text: string };
+/** Mirrors Rust `enum CellValue { Null, Text(String), Bytes(String) }` serde representation */
+export type CellValue = "Null" | { Text: string } | { Bytes: string };
 
 export function cellIsNull(v: CellValue | undefined): boolean {
   return v === undefined || v === "Null";
 }
 
+export function cellIsBytes(v: CellValue | undefined): boolean {
+  return typeof v === "object" && v !== null && "Bytes" in v;
+}
+
+export function cellBytesHex(v: CellValue | undefined): string {
+  if (typeof v === "object" && v !== null && "Bytes" in v) return v.Bytes;
+  return "";
+}
+
 export function cellText(v: CellValue | undefined): string {
   if (!v || v === "Null") return "";
+  if ("Bytes" in v) return `0x${v.Bytes}`;
   return v.Text;
 }
 
 export function cellDisplay(v: CellValue | undefined): string {
   if (!v || v === "Null") return "NULL";
+  if ("Bytes" in v) {
+    const byteLen = Math.floor(v.Bytes.length / 2);
+    const preview = v.Bytes.slice(0, 24).toUpperCase();
+    return `[BLOB ${byteLen}B] 0x${preview}${v.Bytes.length > 24 ? "…" : ""}`;
+  }
   return v.Text;
 }
 
 export function cellEquals(a: CellValue | undefined, b: CellValue | undefined): boolean {
   if (cellIsNull(a) && cellIsNull(b)) return true;
   if (cellIsNull(a) || cellIsNull(b)) return false;
+  if (cellIsBytes(a) !== cellIsBytes(b)) return false;
   return cellText(a) === cellText(b);
 }
 
@@ -266,6 +286,7 @@ export interface FetchTablePageResponse {
 }
 
 export interface BatchApplyResponse {
+  refreshed_rows: [number, CellValue[]][] | null;
   plan: CompiledBatchPlan;
   elapsed_ms: number;
   rollback_sql: string[];
@@ -374,6 +395,9 @@ export function newConnectionTemplate(kind: DbKind): ConnectionConfig {
     group: "默认分组",
     read_only: false,
     color_tag: "",
+    tls_mode: "Disable",
+    tls_ca_cert: "",
+    tls_accept_invalid_certs: false,
     ssh_enabled: false,
     ssh_host: "",
     ssh_port: 22,

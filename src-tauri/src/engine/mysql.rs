@@ -1,14 +1,14 @@
 use crate::engine::batch_writer::{compile_batch_plan, format_table_ref, DEFAULT_BATCH_CHUNK_SIZE};
-use crate::engine::smart_search::{build_smart_where, escape_sql_str, quote_ident};
+use crate::engine::smart_search::{build_smart_where, escape_sql_str};
 use crate::engine::sql_tools::split_sql_statements;
 use crate::model::{
     BatchChangeSet, CellValue, ColumnInfo, CompiledBatchPlan, ConnectionConfig, DbKind,
     ForeignKeyInfo, IndexInfo, QueryResultSet, SearchChip, SearchMode, TableMeta,
-    TableSchemaDetail,
+    TableSchemaDetail, TlsMode,
 };
 use anyhow::{anyhow, bail, Result};
 use futures_util::{pin_mut, StreamExt};
-use sqlx::mysql::{MySqlConnectOptions, MySqlConnection, MySqlRow};
+use sqlx::mysql::{MySqlConnectOptions, MySqlConnection, MySqlRow, MySqlSslMode};
 use sqlx::{Column, Connection, Executor, Row, TypeInfo, ValueRef};
 use std::time::{Duration, Instant};
 
@@ -23,9 +23,22 @@ impl MySqlSession {
             .filter(|s| !s.is_empty())
             .unwrap_or(cfg.database.as_str());
 
+        let ssl_mode = match cfg.tls_mode {
+            TlsMode::Disable => MySqlSslMode::Disabled,
+            TlsMode::Prefer => MySqlSslMode::Preferred,
+            TlsMode::Require => MySqlSslMode::Required,
+            TlsMode::VerifyCa => MySqlSslMode::VerifyCa,
+            TlsMode::VerifyFull => MySqlSslMode::VerifyIdentity,
+        };
+
         let mut opts = MySqlConnectOptions::new()
             .host(&cfg.host)
-            .port(cfg.port);
+            .port(cfg.port)
+            .ssl_mode(ssl_mode);
+        let ca_path = cfg.tls_ca_cert.trim();
+        if !ca_path.is_empty() {
+            opts = opts.ssl_ca(ca_path);
+        }
         if !cfg.username.is_empty() {
             opts = opts.username(&cfg.username);
         }
@@ -73,13 +86,7 @@ impl MySqlSession {
     {
         let start = Instant::now();
         let trimmed = sql.trim();
-        let upper = trimmed.to_ascii_uppercase();
-        let returns_rows = upper.starts_with("SELECT")
-            || upper.starts_with("SHOW")
-            || upper.starts_with("DESCRIBE")
-            || upper.starts_with("DESC ")
-            || upper.starts_with("EXPLAIN")
-            || upper.starts_with("WITH ");
+        let returns_rows = super::sql_tools::statement_returns_rows(trimmed);
 
         if returns_rows {
             let mut columns = Vec::new();
@@ -87,7 +94,9 @@ impl MySqlSession {
             let mut last_emit = Instant::now();
 
             {
-                let stream = sqlx::query(trimmed).fetch(&mut self.conn);
+                // Use unprepared text protocol (`COM_QUERY`) via Executor::fetch(&str) so SHOW /
+                // DESCRIBE / EXPLAIN / middleware proxies NEVER hit MySQL Error 1295!
+                let stream = self.conn.fetch(trimmed);
                 pin_mut!(stream);
                 while let Some(item) = stream.next().await {
                     let r: MySqlRow = item.map_err(|e| anyhow!("MySQL 查询错误: {}", e))?;
@@ -230,6 +239,7 @@ impl MySqlSession {
             let default_value = r.get(3).and_then(|c| match c {
                 CellValue::Null => None,
                 CellValue::Text(s) => Some(s.clone()),
+                CellValue::Bytes(h) => Some(format!("X'{}'", h)),
             });
             let col_key = r.get(4).map(|c| c.as_display().to_string()).unwrap_or_default();
             let extra = r.get(5).map(|c| c.as_display().to_string()).unwrap_or_default();
@@ -453,21 +463,12 @@ impl MySqlSession {
         let effective_sort = sort_col
             .or_else(|| detail.columns.iter().find(|c| c.is_primary_key).map(|c| c.name.as_str()))
             .or_else(|| detail.columns.first().map(|c| c.name.as_str()));
-        let order_sql = effective_sort
-            .map(|c| {
-                format!(
-                    " ORDER BY {} {}",
-                    quote_ident(c, DbKind::MySql),
-                    if sort_desc { "DESC" } else { "ASC" }
-                )
-            })
-            .unwrap_or_default();
-
-        let offset = page.saturating_sub(1) * page_size;
+        let order_sql = super::sql_tools::stable_order(&detail.columns, effective_sort, sort_desc, DbKind::MySql);
+        let offset = page.saturating_sub(1).saturating_mul(page_size);
         let target_rows = ((total.max(0) as usize).saturating_sub(offset)).min(page_size);
         let data_sql = format!(
             "SELECT * FROM {}{}{} LIMIT {} OFFSET {};",
-            tbl_ref, where_sql, order_sql, page_size, offset
+            tbl_ref, where_sql, order_sql, page_size.saturating_add(1), offset
         );
         on_progress(0, target_rows, "正在流式拉取数据...");
         let mut rs = self
@@ -475,8 +476,12 @@ impl MySqlSession {
                 on_progress(loaded, target, "正在流式拉取数据...");
             })
             .await?;
-        if page == 1 && rs.rows.len() < page_size {
-            total = rs.rows.len() as i64;
+        // Statistics can underestimate large tables. Probe one extra row to keep Next usable.
+        if rs.rows.len() > page_size {
+            rs.rows.truncate(page_size);
+            total = total.max(offset.saturating_add(page_size).saturating_add(1) as i64);
+        } else if !rs.rows.is_empty() || page == 1 {
+            total = offset.saturating_add(rs.rows.len()) as i64;
         }
         if rs.columns.len() == detail.columns.len() {
             rs.columns = detail.columns.clone();
@@ -537,11 +542,22 @@ fn decode_mysql_cell(row: &MySqlRow, idx: usize) -> CellValue {
         return CellValue::Text(v.to_string());
     }
     if let Ok(bytes) = row.try_get::<Vec<u8>, _>(idx) {
-        if let Ok(s) = std::str::from_utf8(&bytes) {
-            return CellValue::Text(s.to_string());
+        let type_name = row.column(idx).type_info().name().to_ascii_uppercase();
+        let is_bin = type_name.contains("BLOB")
+            || type_name.contains("BINARY")
+            || type_name.contains("GEOMETRY");
+        if !is_bin {
+            if let Ok(s) = std::str::from_utf8(&bytes) {
+                return CellValue::Text(s.to_string());
+            }
         }
-        let hex: String = bytes.iter().take(64).map(|b| format!("{:02X}", b)).collect();
-        return CellValue::Text(format!("0x{}", hex));
+        let slice = &bytes[..bytes.len().min(524_288)];
+        let mut hex = String::with_capacity(slice.len() * 2);
+        for b in slice {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{:02x}", b);
+        }
+        return CellValue::Bytes(hex);
     }
     CellValue::Null
 }

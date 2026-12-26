@@ -3,6 +3,9 @@
 pub mod model;
 pub mod engine;
 mod state;
+mod guarded;
+mod workspace;
+use workspace::{load_workspace, update_workspace};
 #[cfg(windows)]
 mod webview2_embedded;
 
@@ -20,7 +23,7 @@ use crate::engine::smart_search::quote_ident;
 use crate::engine::sql_tools::format_sql;
 use crate::engine::sqlite::SqliteConn;
 use crate::engine::ssh_tunnel::SshTunnel;
-use crate::model::storage::{load_state, save_state};
+use crate::model::storage::{load_state, save_state_to, config_file};
 use crate::model::{
     AppPersistedState, BatchChangeSet, CellValue, CompiledBatchPlan, ConnectionConfig, DbKind,
     QueryResultSet, RedisBatchOp, RedisKeyDetail, RedisKeyInfo, RollbackRowDiff, RowUpdateEntry,
@@ -55,6 +58,8 @@ struct FetchTablePageResponse {
 
 #[derive(Debug, Clone, Serialize)]
 struct BatchApplyResponse {
+    // None: membership/order may have changed; reload the current page.
+    refreshed_rows: Option<Vec<(usize, Vec<CellValue>)>>,
     plan: CompiledBatchPlan,
     elapsed_ms: u128,
     rollback_sql: Vec<String>,
@@ -107,8 +112,9 @@ fn load_app_state() -> AppPersistedState {
 
 #[tauri::command]
 fn save_app_state(state: AppPersistedState) -> Result<(), String> {
-    save_state(&state);
-    Ok(())
+    static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = WRITE.lock().map_err(|e| e.to_string())?;
+    save_state_to(&config_file(), &state).map_err(|e|e.to_string())
 }
 
 #[tauri::command]
@@ -117,18 +123,41 @@ fn parse_connection_uri(uri: String) -> Result<ConnectionConfig, String> {
 }
 
 #[tauri::command]
-fn pick_sqlite_file() -> Option<String> {
-    rfd::FileDialog::new()
-        .add_filter("SQLite DB", &["db", "sqlite", "sqlite3"])
-        .pick_file()
-        .map(|p| p.to_string_lossy().to_string())
+async fn pick_sqlite_file() -> Option<String> {
+    tokio::task::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .add_filter("SQLite DB", &["db", "sqlite", "sqlite3"])
+            .pick_file()
+            .map(|p| p.to_string_lossy().to_string())
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[tauri::command]
-fn pick_ssh_key_file() -> Option<String> {
-    rfd::FileDialog::new()
-        .pick_file()
-        .map(|p| p.to_string_lossy().to_string())
+async fn pick_ssh_key_file() -> Option<String> {
+    tokio::task::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .pick_file()
+            .map(|p| p.to_string_lossy().to_string())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[tauri::command]
+async fn pick_tls_ca_file() -> Option<String> {
+    tokio::task::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .add_filter("PEM / CRT Certificate", &["pem", "crt", "cer"])
+            .pick_file()
+            .map(|p| p.to_string_lossy().to_string())
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[tauri::command]
@@ -344,6 +373,9 @@ async fn fetch_table_page(
     app: AppHandle,
     backend: State<'_, Arc<AppBackendState>>,
 ) -> Result<FetchTablePageResponse, String> {
+    if args.chips.iter().any(|chip| matches!(chip.op, model::FilterOperator::Custom)) {
+        workspace::authorize(&args.cfg, "自定义 SQL 筛选").await?;
+    }
     let cached_schema = if args.refresh_schema {
         None
     } else {
@@ -518,10 +550,20 @@ async fn fetch_table_page(
         rs.rows.clone()
     };
 
+    let columns = &detail.columns;
+    let sort_index = args.sort_col.as_ref().and_then(|name| columns.iter().position(|c| &c.name == name))
+        .or_else(|| if matches!(args.cfg.kind, DbKind::Sqlite) { None } else {
+            columns.iter().position(|c| c.is_primary_key)
+        }).unwrap_or(0);
     backend.tab_cache.lock().await.insert(
         args.tab_id,
         CachedTabData {
+            page_id: uuid::Uuid::new_v4(),
+            sort_index,
+            filter_sql: where_sql.clone(),
+            custom_filter: args.chips.iter().any(|c| matches!(c.op, model::FilterOperator::Custom)),
             detail: detail.clone(),
+            origin: (args.cfg.id.clone(), args.database.clone(), args.schema.clone(), args.table.clone()),
             rows: rs.rows,
         },
     );
@@ -556,8 +598,26 @@ async fn get_table_rows_slice(
     Ok(entry.rows[start..end].to_vec())
 }
 
+// Grid writes need a complete original key. Matching every displayed value
+// instead can affect multiple identical rows on a table without a key.
+fn validate_grid_keys(changes: &BatchChangeSet, columns: &[crate::model::ColumnInfo]) -> Result<(), String> {
+    let keys: Vec<_> = columns.iter().filter(|c| c.is_primary_key).collect();
+    let locators = changes.updates.iter().map(|u| &u.pk_values).chain(changes.deletes.iter());
+    for locator in locators {
+        if keys.is_empty() || locator.len() != keys.len()
+            || keys.iter().any(|key| !locator.iter().any(|(name, val)| {
+                name == &key.name && !matches!(val, CellValue::Null)
+            }))
+        {
+            return Err("缺少完整的非空主键，无法唯一定位记录".into());
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn preview_batch_sql(db_kind: DbKind, changes: BatchChangeSet) -> Result<CompiledBatchPlan, String> {
+    validate_grid_keys(&changes, &changes.columns)?;
     compile_batch_plan(db_kind, &changes, DEFAULT_BATCH_CHUNK_SIZE).map_err(|e| e.to_string())
 }
 
@@ -571,9 +631,23 @@ async fn apply_table_batch(
     dirty_cells_list: Vec<(usize, usize, CellValue)>,
     backend: State<'_, Arc<AppBackendState>>,
 ) -> Result<BatchApplyResponse, String> {
+    workspace::authorize(&cfg, &format!("{} / {}：更新 {}，删除 {}，新增 {}",database,changes.table,changes.updates.len(),changes.deletes.len(),changes.inserts.len())).await?;
+    let mut checks = Vec::new();
+    let page_id;
     // Build exact inverse rollback SQL + structured row diff snapshots from cached untouched original rows BEFORE committing!
     let (rollback_sql, diff_columns, diff_pk_col, diff_rows) = {
         let cache = backend.tab_cache.lock().await;
+        let entry = cache.get(&tab_id).ok_or("表已关闭，请重新加载")?;
+        page_id = entry.page_id;
+        if entry.origin != (cfg.id.clone(), database.clone(), changes.schema.clone(), changes.table.clone())
+            || entry.detail.columns.iter().map(|c| &c.name).ne(changes.columns.iter().map(|c| &c.name)) {
+            return Err("表或字段已变化，请刷新后核对".into());
+        }
+        if !changes.updates.is_empty() || !changes.deletes.is_empty() {
+            validate_grid_keys(&changes, &entry.detail.columns)?;
+            checks = guarded::checks(cfg.kind, &changes, entry, &dirty_cells_list, &deleted_row_indices)
+                .map_err(|e|e.to_string())?;
+        }
         if let Some(entry) = cache.get(&tab_id) {
             let cols = &entry.detail.columns;
             let pk_indices: Vec<usize> = cols
@@ -755,52 +829,22 @@ async fn apply_table_batch(
         }
     };
 
-    let res = match cfg.kind {
-        DbKind::Sqlite => {
-            let path = cfg.file_path.clone();
-            tokio::task::spawn_blocking(move || {
-                let c = SqliteConn::open(&path)?;
-                c.apply_batch(&changes)
-            })
-            .await
-            .unwrap_or_else(|e| Err(anyhow::anyhow!("{}", e)))
-        }
-        DbKind::Postgres => async {
-            let (sess, reused) = backend.get_pg(&cfg, Some(&database)).await?;
-            match sess.apply_batch(&changes).await {
-                Ok(v) => Ok(v),
-                Err(_e) if reused && sess.client.is_closed() => {
-                    backend.evict_pg(&cfg, Some(&database)).await;
-                    let (fresh, _) = backend.get_pg(&cfg, Some(&database)).await?;
-                    fresh.apply_batch(&changes).await
-                }
-                Err(e) => Err(e),
-            }
-        }
-        .await,
-        DbKind::MySql => async {
-            let (sess_arc, reused) = backend.get_mysql(&cfg, Some(&database)).await?;
-            let first = {
-                let mut sess = sess_arc.lock().await;
-                sess.apply_batch(&changes).await
-            };
-            match first {
-                Ok(v) => Ok(v),
-                Err(e) if reused && looks_like_conn_drop(&e) => {
-                    backend.evict_mysql(&cfg, Some(&database)).await;
-                    let (fresh_arc, _) = backend.get_mysql(&cfg, Some(&database)).await?;
-                    let mut fresh = fresh_arc.lock().await;
-                    fresh.apply_batch(&changes).await
-                }
-                Err(e) => Err(e),
-            }
-        }
-        .await,
-        DbKind::Redis => Err(anyhow::anyhow!("Redis 请使用 Pipeline 批量写入")),
+    let resolved = backend.resolve_cfg(&cfg).await.map_err(|e|e.to_string())?;
+    let res = if matches!(cfg.kind, DbKind::Sqlite) {
+        tokio::task::spawn_blocking(move || {
+            tauri::async_runtime::block_on(guarded::apply(&resolved, &database, &changes, checks))
+        }).await.map_err(|e|e.to_string())?
+    } else {
+        guarded::apply(&resolved, &database, &changes, checks).await
     };
-
-    let (plan, elapsed_ms) = res.map_err(|e| e.to_string())?;
+    let (plan, elapsed_ms, readback) = res.map_err(|e| e.to_string())?;
+    let refreshed_rows = if let Some(rows) = readback {
+        let mut cache = backend.tab_cache.lock().await;
+        cache.get_mut(&tab_id).filter(|entry| entry.page_id == page_id)
+            .and_then(|entry| guarded::patch_cache(entry, &dirty_cells_list, rows))
+    } else { None };
     Ok(BatchApplyResponse {
+        refreshed_rows,
         plan,
         elapsed_ms,
         rollback_sql,
@@ -817,8 +861,8 @@ async fn rollback_operation(
     statements: Vec<String>,
     backend: State<'_, Arc<AppBackendState>>,
 ) -> Result<String, String> {
+    workspace::authorize(&cfg, "回滚历史操作").await?;
     let stmt_count = statements.len();
-    let tx_script = format!("BEGIN;\n{}\nCOMMIT;", statements.join("\n"));
     let res: anyhow::Result<String> = match cfg.kind {
         DbKind::Sqlite => {
             let path = cfg.file_path.clone();
@@ -837,15 +881,25 @@ async fn rollback_operation(
             .await
             .unwrap_or_else(|e| Err(anyhow::anyhow!("{}", e)))
         }
+        // Use a dedicated connection (with SSH resolution) and explicit ROLLBACK on any error
+        // so a failed rollback NEVER poisons the shared connection pool with 25P02 aborted state!
         DbKind::Postgres => async {
-            let (sess, _) = backend.get_pg(&cfg, Some(&database)).await?;
-            sess.execute_script(&tx_script).await?;
+            let resolved = backend.resolve_cfg(&cfg).await?;
+            let sess = PgSession::connect(&resolved, Some(&database)).await?;
+            sess.execute_single("BEGIN;").await?;
+            for s in &statements {
+                if let Err(e) = sess.execute_single(s).await {
+                    let _ = sess.execute_single("ROLLBACK;").await;
+                    return Err(e);
+                }
+            }
+            sess.execute_single("COMMIT;").await?;
             Ok(format!("已成功回滚 {} 条 SQL（单事务原子恢复）", stmt_count))
         }
         .await,
         DbKind::MySql => async {
-            let (sess_arc, _) = backend.get_mysql(&cfg, Some(&database)).await?;
-            let mut sess = sess_arc.lock().await;
+            let resolved = backend.resolve_cfg(&cfg).await?;
+            let mut sess = MySqlSession::connect(&resolved, Some(&database)).await?;
             sess.execute_single("START TRANSACTION;").await?;
             for s in &statements {
                 if let Err(e) = sess.execute_single(s).await {
@@ -869,6 +923,7 @@ async fn execute_sql_script(
     sql: String,
     backend: State<'_, Arc<AppBackendState>>,
 ) -> Result<Vec<QueryResultSet>, String> {
+    workspace::authorize(&cfg, "执行 SQL（包括文件脚本）").await?;
     let res = match cfg.kind {
         DbKind::Sqlite => {
             let path = cfg.file_path.clone();
@@ -880,36 +935,14 @@ async fn execute_sql_script(
             .unwrap_or_else(|e| Err(anyhow::anyhow!("{}", e)))
         }
         DbKind::Postgres => async {
-            let (sess, reused) = backend.get_pg(&cfg, Some(&database)).await?;
-            match sess.execute_script(&sql).await {
-                Ok(v) => Ok(v),
-                Err(_e) if reused && sess.client.is_closed() => {
-                    backend.evict_pg(&cfg, Some(&database)).await;
-                    let (fresh, _) = backend.get_pg(&cfg, Some(&database)).await?;
-                    fresh.execute_script(&sql).await
-                }
-                Err(e) => Err(e),
-            }
-        }
-        .await,
+            let (sess, _) = backend.get_pg(&cfg, Some(&database)).await?;
+            sess.execute_script(&sql).await
+        }.await,
         DbKind::MySql => async {
-            let (sess_arc, reused) = backend.get_mysql(&cfg, Some(&database)).await?;
-            let first = {
-                let mut sess = sess_arc.lock().await;
-                sess.execute_script(&sql).await
-            };
-            match first {
-                Ok(v) => Ok(v),
-                Err(e) if reused && looks_like_conn_drop(&e) => {
-                    backend.evict_mysql(&cfg, Some(&database)).await;
-                    let (fresh_arc, _) = backend.get_mysql(&cfg, Some(&database)).await?;
-                    let mut fresh = fresh_arc.lock().await;
-                    fresh.execute_script(&sql).await
-                }
-                Err(e) => Err(e),
-            }
-        }
-        .await,
+            let (arc, _) = backend.get_mysql(&cfg, Some(&database)).await?;
+            let mut sess = arc.lock().await;
+            sess.execute_script(&sql).await
+        }.await,
         DbKind::Redis => Err(anyhow::anyhow!("Redis 请使用 Redis 控制台")),
     };
     res.map_err(|e| e.to_string())
@@ -922,6 +955,7 @@ async fn execute_ddl(
     sql: String,
     backend: State<'_, Arc<AppBackendState>>,
 ) -> Result<String, String> {
+    workspace::authorize(&cfg, "修改表结构").await?;
     let res: anyhow::Result<String> = match cfg.kind {
         DbKind::Sqlite => {
             let path = cfg.file_path.clone();
@@ -970,10 +1004,16 @@ async fn export_table_wizard(
     };
     let ext = fmt.ext();
     let default_name = format!("{}.{}", args.table, ext);
-    let Some(save_path) = rfd::FileDialog::new()
-        .set_file_name(&default_name)
-        .add_filter(fmt.label(), &[ext])
-        .save_file()
+    let label = fmt.label().to_string();
+    let ext_owned = ext.to_string();
+    let Some(save_path) = tokio::task::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .add_filter(&label, &[ext_owned.as_str()])
+            .save_file()
+    })
+    .await
+    .map_err(|e| e.to_string())?
     else {
         return Ok(None);
     };
@@ -1070,10 +1110,17 @@ async fn export_sql_result(
         _ => ExportFormat::SqlInsert,
     };
     let ext = fmt.ext();
-    let Some(save_path) = rfd::FileDialog::new()
-        .set_file_name(&format!("query_result.{}", ext))
-        .add_filter(fmt.label(), &[ext])
-        .save_file()
+    let default_name = format!("query_result.{}", ext);
+    let label = fmt.label().to_string();
+    let ext_owned = ext.to_string();
+    let Some(save_path) = tokio::task::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .add_filter(&label, &[ext_owned.as_str()])
+            .save_file()
+    })
+    .await
+    .map_err(|e| e.to_string())?
     else {
         return Ok(None);
     };
@@ -1101,9 +1148,13 @@ async fn export_sql_result(
 
 #[tauri::command]
 async fn import_table_file(columns: Vec<crate::model::ColumnInfo>) -> Result<Option<Vec<Vec<CellValue>>>, String> {
-    let Some(path) = rfd::FileDialog::new()
-        .add_filter("CSV / JSON", &["csv", "json"])
-        .pick_file()
+    let Some(path) = tokio::task::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .add_filter("CSV / JSON", &["csv", "json"])
+            .pick_file()
+    })
+    .await
+    .map_err(|e| e.to_string())?
     else {
         return Ok(None);
     };
@@ -1134,10 +1185,14 @@ async fn dump_table_sql(
         table,
         if with_data { "full" } else { "schema" }
     );
-    let Some(save_path) = rfd::FileDialog::new()
-        .set_file_name(&default_name)
-        .add_filter("SQL File", &["sql"])
-        .save_file()
+    let Some(save_path) = tokio::task::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .add_filter("SQL File", &["sql"])
+            .save_file()
+    })
+    .await
+    .map_err(|e| e.to_string())?
     else {
         return Ok(None);
     };
@@ -1223,6 +1278,13 @@ async fn dump_table_sql(
                         .map(|v| match v {
                             CellValue::Null => "NULL".to_string(),
                             CellValue::Text(s) => format!("'{}'", s.replace('\'', "''")),
+                            CellValue::Bytes(hex) => {
+                                crate::engine::batch_writer::format_sql_literal(
+                                    &CellValue::Bytes(hex.clone()),
+                                    None,
+                                    kind,
+                                )
+                            }
                         })
                         .collect();
                     format!("  ({})", vals.join(", "))
@@ -1251,9 +1313,13 @@ async fn run_sql_file_dialog(
     database: String,
     backend: State<'_, Arc<AppBackendState>>,
 ) -> Result<Option<String>, String> {
-    let Some(path) = rfd::FileDialog::new()
-        .add_filter("SQL Script", &["sql"])
-        .pick_file()
+    let Some(path) = tokio::task::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .add_filter("SQL Script", &["sql"])
+            .pick_file()
+    })
+    .await
+    .map_err(|e| e.to_string())?
     else {
         return Ok(None);
     };
@@ -1326,6 +1392,7 @@ async fn redis_apply_batch(
     ops: Vec<RedisBatchOp>,
     backend: State<'_, Arc<AppBackendState>>,
 ) -> Result<(usize, u128), String> {
+    workspace::authorize(&cfg, "Redis 批量修改").await?;
     let (sess_arc, _) = backend.get_redis(&cfg, Some(db_index)).await.map_err(|e| e.to_string())?;
     let mut sess = sess_arc.lock().await;
     sess.apply_batch_pipeline(&ops).await.map_err(|e| e.to_string())
@@ -1338,21 +1405,10 @@ async fn redis_cli_command(
     command: String,
     backend: State<'_, Arc<AppBackendState>>,
 ) -> Result<(String, u128), String> {
-    let (sess_arc, reused) = backend.get_redis(&cfg, Some(db_index)).await.map_err(|e| e.to_string())?;
-    let first = {
-        let mut sess = sess_arc.lock().await;
-        sess.run_cli_command(&command).await
-    };
-    match first {
-        Ok(v) => Ok(v),
-        Err(e) if reused && looks_like_conn_drop(&e) => {
-            backend.evict_redis(&cfg, Some(db_index)).await;
-            let (fresh_arc, _) = backend.get_redis(&cfg, Some(db_index)).await.map_err(|e| e.to_string())?;
-            let mut fresh = fresh_arc.lock().await;
-            fresh.run_cli_command(&command).await.map_err(|e| e.to_string())
-        }
-        Err(e) => Err(e.to_string()),
-    }
+    workspace::authorize(&cfg, "执行 Redis 命令").await?;
+    let (arc, _) = backend.get_redis(&cfg, Some(db_index)).await.map_err(|e|e.to_string())?;
+    let mut sess = arc.lock().await;
+    sess.run_cli_command(&command).await.map_err(|e|e.to_string())
 }
 
 #[tauri::command]
@@ -1440,6 +1496,10 @@ fn load_window_icon() -> Option<tauri::image::Image<'static>> {
 /// Prepare an isolated per-process WebView2 user-data directory so multiple instances (or mixed
 /// Explorer/Admin launches) NEVER hit Windows WebView2 `0x800700AA` ("请求的资源在使用中") crash!
 fn prepare_webview_data_dir() -> std::path::PathBuf {
+    // Isolated workspaces must not touch the WebView profiles of running desktop instances.
+    if std::env::var_os("ROWCRAFT_CONFIG_DIR").is_some_and(|dir| !dir.is_empty()) {
+        return model::storage::config_dir().join(format!("wv_{}", std::process::id()));
+    }
     let base = dirs::data_local_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("RowCraft");
@@ -1490,11 +1550,13 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            load_workspace, update_workspace,
             load_app_state,
             save_app_state,
             parse_connection_uri,
             pick_sqlite_file,
             pick_ssh_key_file,
+            pick_tls_ca_file,
             format_sql_text,
             close_connection,
             close_table_tab,
@@ -1528,6 +1590,29 @@ fn main() {
 mod ipc_contract_tests {
     use super::*;
     use crate::model::{CellHAlign, FilterOperator, RedisValue};
+
+    #[test]
+    fn grid_requires_complete_original_key_but_allows_inserts() {
+        let mut batch = BatchChangeSet {
+            schema: String::new(), table: "t".into(), columns: vec![],
+            inserts: vec![vec![CellValue::Null]], updates: vec![], deletes: vec![],
+        };
+        assert!(validate_grid_keys(&batch, &[]).is_ok());
+        let key = |name: &str| crate::model::ColumnInfo {
+            name: name.into(), data_type: "int".into(), nullable: false, default_value: None,
+            is_primary_key: true, is_auto_increment: false, comment: String::new(),
+        };
+        let cols = [key("a"), key("b")];
+        batch.deletes.push(vec![("a".into(), CellValue::Text("1".into()))]);
+        assert!(validate_grid_keys(&batch, &[]).is_err());
+        assert!(validate_grid_keys(&batch, &cols).is_err());
+        batch.deletes[0].push(("b".into(), CellValue::Null));
+        assert!(validate_grid_keys(&batch, &cols).is_err());
+        batch.deletes[0][1].1 = CellValue::Text("2".into());
+        assert!(validate_grid_keys(&batch, &cols).is_ok());
+        batch.updates.push(RowUpdateEntry { pk_values: vec![], changes: BTreeMap::new() });
+        assert!(validate_grid_keys(&batch, &cols).is_err());
+    }
 
     #[test]
     fn test_fetch_table_page_all_24_operators_and_search_chip_schema() {

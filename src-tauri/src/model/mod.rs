@@ -53,6 +53,27 @@ fn default_ssh_port() -> u16 {
     22
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TlsMode {
+    Disable,
+    Prefer,
+    Require,
+    VerifyCa,
+    VerifyFull,
+}
+
+impl Default for TlsMode {
+    fn default() -> Self {
+        TlsMode::Disable
+    }
+}
+
+impl TlsMode {
+    pub fn is_enabled(&self) -> bool {
+        !matches!(self, TlsMode::Disable)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectionConfig {
     pub id: String,
@@ -73,6 +94,15 @@ pub struct ConnectionConfig {
     /// Optional color safety badge: "" | "red" | "amber" | "green" | "blue" | "purple" | "#RRGGBB"
     #[serde(default)]
     pub color_tag: String,
+    /// TLS / SSL encryption mode (PostgreSQL / MySQL)
+    #[serde(default)]
+    pub tls_mode: TlsMode,
+    /// Optional PEM CA certificate file path for VerifyCa / VerifyFull
+    #[serde(default)]
+    pub tls_ca_cert: String,
+    /// Allow self-signed / untrusted server certificates under Require mode
+    #[serde(default)]
+    pub tls_accept_invalid_certs: bool,
     /// Optional built-in pure-Rust SSH Tunnel (for Postgres / MySQL / Redis)
     #[serde(default)]
     pub ssh_enabled: bool,
@@ -112,6 +142,9 @@ impl ConnectionConfig {
             group: "默认分组".to_string(),
             read_only: false,
             color_tag: String::new(),
+            tls_mode: TlsMode::Disable,
+            tls_ca_cert: String::new(),
+            tls_accept_invalid_certs: false,
             ssh_enabled: false,
             ssh_host: String::new(),
             ssh_port: 22,
@@ -149,7 +182,30 @@ impl ConnectionConfig {
         };
 
         let mut cfg = Self::new_template(kind);
-        let without_query = rest.split('?').next().unwrap_or(rest);
+        let (without_query, query_str) = match rest.split_once('?') {
+            Some((a, b)) => (a, Some(b)),
+            None => (rest, None),
+        };
+        if let Some(qs) = query_str {
+            for pair in qs.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    let kl = k.to_ascii_lowercase();
+                    let vl = v.to_ascii_lowercase();
+                    if kl == "sslmode" || kl == "ssl-mode" {
+                        cfg.tls_mode = match vl.as_str() {
+                            "disable" | "disabled" => TlsMode::Disable,
+                            "prefer" | "preferred" => TlsMode::Prefer,
+                            "require" | "required" => TlsMode::Require,
+                            "verify-ca" | "verify_ca" => TlsMode::VerifyCa,
+                            "verify-full" | "verify_full" | "verify-identity" => TlsMode::VerifyFull,
+                            _ => cfg.tls_mode,
+                        };
+                    } else if kl == "ssl" && (vl == "true" || vl == "1") {
+                        cfg.tls_mode = TlsMode::Require;
+                    }
+                }
+            }
+        }
         let (auth_part, host_db_part) = match without_query.rsplit_once('@') {
             Some((a, b)) => (Some(a), b),
             None => (None, without_query),
@@ -422,6 +478,15 @@ impl ColumnInfo {
             || t.is_empty()
     }
 
+    pub fn is_binary_type(&self) -> bool {
+        let t = self.data_type.to_lowercase();
+        t == "bytea"
+            || t.contains("blob")
+            || t.contains("binary")
+            || t == "geometry"
+            || t == "geography"
+    }
+
     pub fn pg_cast_type(&self) -> String {
         let t = self.data_type.trim().to_lowercase();
         if t.is_empty() {
@@ -507,11 +572,13 @@ pub struct TableSchemaDetail {
     pub auto_inc_step: Option<i64>,
 }
 
-/// Cell value represented cleanly for grid editing & lossless NULL distinction.
+/// Cell value represented cleanly for grid editing, lossless NULL distinction,
+/// and binary/BLOB protection (canonical lowercase hex string without `0x` prefix).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CellValue {
     Null,
     Text(String),
+    Bytes(String),
 }
 
 impl CellValue {
@@ -519,6 +586,7 @@ impl CellValue {
         match self {
             CellValue::Null => "NULL",
             CellValue::Text(s) => s.as_str(),
+            CellValue::Bytes(hex) => hex.as_str(),
         }
     }
 
@@ -526,10 +594,15 @@ impl CellValue {
         matches!(self, CellValue::Null)
     }
 
+    pub fn is_bytes(&self) -> bool {
+        matches!(self, CellValue::Bytes(_))
+    }
+
     pub fn to_editable_string(&self) -> String {
         match self {
             CellValue::Null => String::new(),
             CellValue::Text(s) => s.clone(),
+            CellValue::Bytes(hex) => format!("0x{}", hex),
         }
     }
 }

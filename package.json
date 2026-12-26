@@ -5,6 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "check": "tsc --noEmit",
+    "test": "npm run check && python tests/grid_browser.py",
     "build": "vite build"
   },
   "dependencies": {

@@ -16,12 +16,51 @@ import {
   SearchMode,
   TableLoadProgressPayload,
   TableSchemaDetail,
+  cellBytesHex,
   cellDisplay,
   cellEquals,
+  cellIsBytes,
   cellIsNull,
   cellText,
   makeCellText,
 } from "./types";
+
+function formatHexDumpFromHex(hex: string): string {
+  const clean = hex.replace(/[^0-9a-fA-F]/g, "").toLowerCase();
+  const totalBytes = Math.floor(clean.length / 2);
+  if (totalBytes === 0) return "(空二进制数据)";
+  const maxBytes = Math.min(totalBytes, 4096);
+  const lines: string[] = [];
+  for (let off = 0; off < maxBytes; off += 16) {
+    const end = Math.min(off + 16, maxBytes);
+    const hexCols: string[] = [];
+    let ascii = "";
+    for (let i = off; i < off + 16; i++) {
+      if (i < end) {
+        const pair = clean.slice(i * 2, i * 2 + 2).toUpperCase();
+        hexCols.push(pair);
+        const byte = parseInt(pair, 16);
+        ascii += byte >= 0x20 && byte <= 0x7e ? String.fromCharCode(byte) : ".";
+      } else {
+        hexCols.push("  ");
+        ascii += " ";
+      }
+    }
+    lines.push(`${off.toString(16).padStart(6, "0")}  ${hexCols.slice(0, 8).join(" ")}  ${hexCols.slice(8).join(" ")}  |${ascii}|`);
+  }
+  if (totalBytes > maxBytes) {
+    lines.push(`... 共 ${totalBytes} 字节，仅展示前 ${maxBytes} 字节`);
+  }
+  return lines.join("\n");
+}
+
+function formatHexDumpFromText(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let hex = "";
+  const cap = Math.min(bytes.length, 4096);
+  for (let i = 0; i < cap; i++) hex += bytes[i].toString(16).padStart(2, "0");
+  return formatHexDumpFromHex(hex);
+}
 
 const ROW_H = 25;
 
@@ -39,7 +78,15 @@ interface UndoEntry {
   cells: [number, number, CellValue][];
 }
 
+export interface GridLayout {
+  order: string[];
+  widths: Record<string, number>;
+  frozen: number;
+  pageSize: number;
+}
 export interface TableTabCallbacks {
+  layout?: GridLayout;
+  onLayout?: (layout: GridLayout) => void;
   getConn: () => ConnectionConfig | undefined;
   getSearchMode: () => SearchMode;
   getCellAlign: () => CellHAlign;
@@ -66,6 +113,20 @@ function parseTsvGrid(text: string): string[][] {
   const cleaned = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
   const lines = cleaned.endsWith("\n") ? cleaned.slice(0, -1).split("\n") : cleaned.split("\n");
   return lines.map((l) => l.split("\t"));
+}
+
+export function canCloseGrids(grids: TableGridController[], warn: (message: string) => void): boolean {
+  const busy = grids.find(grid => grid.busy);
+  if (busy) {
+    warn(`表 ${busy.table} 正在处理数据，请稍后再关闭`);
+    return false;
+  }
+  const dirty: string[] = [];
+  for (const grid of grids) {
+    grid.commitInlineEdit();
+    if (grid.pendingCount()) dirty.push(grid.table);
+  }
+  return !dirty.length || window.confirm(`以下表有未保存的修改：${dirty.join("、")}。确定放弃修改并关闭吗？`);
 }
 
 export class TableGridController {
@@ -101,10 +162,23 @@ export class TableGridController {
   showWhereSql = false;
   showBatchReplace = false;
   showCellDrawer = false;
+  private drawerMode: "text" | "json" | "hex" = "text";
   lastElapsedMs = 0;
 
   // Loading state
-  loading = true;
+  loading = false;
+  private saving = false;
+  private importing = false;
+  private pageVersion = 0;
+
+  get busy() {
+    return this.loading || this.saving || this.importing;
+  }
+
+  private syncBusy() {
+    const grid = this.loadingEl?.parentElement;
+    if (grid) grid.inert = this.busy;
+  }
   loadLoaded = 0;
   loadTarget = 500;
   loadStage = "正在连接数据库...";
@@ -175,6 +249,163 @@ export class TableGridController {
     this.table = table;
     for (const c of initialHidden) this.hiddenCols.add(c);
     this.cb = cb;
+    this.layout = cb.layout;
+    if (this.layout && Number.isInteger(this.layout.pageSize)) {
+      this.pageSize = Math.min(500000, Math.max(500,this.layout.pageSize));
+    }
+  }
+
+  private layout?: GridLayout;
+  // UI indexes follow the displayed order; IPC indexes always follow SELECT *.
+  private source: number[] = [];
+  private frozen = 0;
+  private cancelHeaderDrag?: () => void;
+
+  // Snapshot only the visible cells once. Moving the pointer never rebuilds the grid.
+  private floatColumn(cell: HTMLElement, from: number, grabX: number) {
+    const preview = document.createElement("div");
+    preview.className = "tv-column-float";
+    preview.setAttribute("aria-hidden", "true");
+    const head = document.createElement("div");
+    head.textContent = this.columns[from].name;
+    preview.appendChild(head);
+    const rect = cell.getBoundingClientRect();
+    const bottom = this.viewportEl!.getBoundingClientRect().bottom;
+    const originals: HTMLElement[] = [];
+    const rows = [...this.renderedRowEls].sort(([a], [b]) => a - b);
+    for (const [, row] of rows) {
+      const bounds = row.getBoundingClientRect();
+      if (bounds.bottom <= rect.bottom || bounds.top >= bottom) continue;
+      const original = row.querySelector<HTMLElement>(`.tv-cell[data-col="${from}"]`);
+      if (!original) continue;
+      originals.push(original);
+      if (preview.childElementCount > 4) continue;
+      const sample = document.createElement("div");
+      sample.textContent = (original.querySelector("input")?.value ?? original.textContent ?? "").slice(0, 160);
+      preview.appendChild(sample);
+    }
+    for (const original of originals) original.classList.add("tv-lifted-source");
+    preview.style.width = Math.min(320, Math.max(108, rect.width)) + "px";
+    document.body.appendChild(preview);
+    const width = preview.offsetWidth;
+    const height = preview.offsetHeight;
+    const offset = width * (grabX - rect.left) / Math.max(1, rect.width);
+    return {
+      move(x: number, y: number) {
+        const left = Math.max(6, Math.min(innerWidth - width - 6, x - offset));
+        const top = y + 16 + height < innerHeight ? y + 16 : Math.max(6, y - height - 16);
+        preview.style.transform = `translate3d(${Math.round(left)}px,${Math.round(top)}px,0)`;
+      },
+      remove() {
+        preview.remove();
+        for (const original of originals) original.classList.remove("tv-lifted-source");
+      },
+    };
+  }
+
+  // Do not use HTML5 drag/drop: the desktop WebView may consume native drops.
+  private beginHeaderDrag(e: PointerEvent, cell: HTMLElement, from: number) {
+    if (!e.isPrimary || e.button !== 0 || e.shiftKey || this.busy) return;
+    if ((e.target as Element).closest(".tv-col-resizer, .tv-sort-btn")) return;
+    const header = this.headerEl;
+    const vp = this.viewportEl;
+    if (!header || !vp) return;
+    e.preventDefault();
+    this.cancelHeaderDrag?.();
+    const id = e.pointerId;
+    const ctrl = new AbortController();
+    const options = { signal: ctrl.signal };
+    let preview: ReturnType<TableGridController["floatColumn"]> | undefined;
+    let target: HTMLElement | null = null;
+    const cleanup = () => {
+      ctrl.abort();
+      this.cancelHeaderDrag = undefined;
+      preview?.remove();
+      target?.classList.remove("drop-before", "drop-after");
+      cell.classList.remove("moving-col");
+      if (cell.hasPointerCapture(id)) cell.releasePointerCapture(id);
+    };
+    const update = (ev: PointerEvent) => {
+      if (!preview) {
+        if (Math.abs(ev.clientX - e.clientX) < 5) return;
+        preview = this.floatColumn(cell, from, e.clientX);
+        cell.classList.add("moving-col");
+      }
+      preview.move(ev.clientX, ev.clientY);
+      const rect = header.getBoundingClientRect();
+      const bounds = vp.getBoundingClientRect();
+      const x = ev.clientX;
+      const inside = ev.clientY >= rect.top - 8 && ev.clientY <= rect.bottom + 24 &&
+        x >= bounds.left && x < bounds.right;
+      const hit = inside ? document.elementFromPoint(x, rect.top + rect.height / 2)
+        ?.closest<HTMLElement>(".tv-col-hdr") : null;
+      target?.classList.remove("drop-before", "drop-after");
+      target = hit && hit.parentElement === header && hit !== cell ? hit : null;
+      if (target) target.classList.add(Number(target.dataset.col) < from ? "drop-before" : "drop-after");
+    };
+    cell.setPointerCapture(id);
+    this.cancelHeaderDrag = cleanup;
+    cell.addEventListener("pointermove", ev => {
+      if (ev.pointerId === id) update(ev);
+    }, options);
+    cell.addEventListener("pointerup", ev => {
+      if (ev.pointerId !== id) return;
+      update(ev);
+      const to = target ? Number(target.dataset.col) : null;
+      cleanup();
+      if (!preview) this.selectColumnRange(from, from);
+      else if (to !== null) this.reorder(from, to);
+    }, options);
+    cell.addEventListener("lostpointercapture", cleanup, options);
+    cell.addEventListener("pointercancel", cleanup, options);
+    window.addEventListener("blur", cleanup, options);
+    window.addEventListener("keydown", ev => {
+      if (ev.key === "Escape") cleanup();
+    }, options);
+  }
+
+  private project(row: CellValue[]) {
+    return this.source.length ? this.source.map(i => row[i]) : row;
+  }
+
+  private original<T>(row: T[]): T[] {
+    if (!this.source.length) return row;
+    const result: T[] = [];
+    this.source.forEach((src, i) => { result[src] = row[i]; });
+    return result;
+  }
+
+  private rememberLayout() {
+    this.layout = {
+      order: this.columns.map(c => c.name), frozen: this.frozen, pageSize: this.pageSize,
+      widths: Object.fromEntries(this.columns.map((c,i) => [c.name,this.colWidths[i]])),
+    };
+    this.cb.onLayout?.(this.layout);
+  }
+
+  private reorder(from: number, to: number) {
+    if (this.busy || from === to || !this.columns[from] || !this.columns[to]) return;
+    this.commitInlineEdit();
+    if (this.pendingCount()) return this.cb.onStatus("请先保存或放弃修改再调整列顺序",true);
+    const move = <T,>(items: T[]) => items.splice(to,0,items.splice(from,1)[0]);
+    if (!this.source.length) this.source = this.columns.map((_,i) => i);
+    move(this.source);
+    move(this.columns);
+    move(this.colWidths);
+    this.rowCache.forEach(row => move(row));
+    this.selection = null;
+    this.savedCells.clear();
+    this.undoStack = [];
+    this.rememberLayout();
+    this.renderFull();
+  }
+
+  private pin(el: HTMLElement, ci: number, header: boolean) {
+    if (ci >= this.frozen) return;
+    let left = 44;
+    for (let i=0; i<ci; i++) if (!this.hiddenCols.has(this.columns[i].name)) left += this.colWidths[i] ?? 120;
+    Object.assign(el.style, {position:"sticky", left:left+"px", zIndex:"3",
+      backgroundColor:header ? "var(--bg-header)" : "var(--bg-canvas)", boxShadow:"1px 0 var(--border-strong)"});
   }
 
   visibleColIndices(): number[] {
@@ -229,6 +460,15 @@ export class TableGridController {
   }
 
   applyBatchCellEdits(edits: [number, number, CellValue][]): number {
+    if (this.busy) return 0;
+    if (edits.some(([r, c]) =>
+      r < 0 || r >= this.totalDisplayRows() || c < 0 || c >= this.columns.length ||
+      (r < this.totalLoaded && !this.rowCache.has(r))
+    )) {
+      this.cb.onStatus("选区包含未加载的行，请加载后再编辑", true);
+      return 0;
+    }
+    if (edits.some(([r]) => r < this.totalLoaded) && !this.hasRowKey()) return 0;
     const undo: [number, number, CellValue][] = [];
     for (const [r, c, v] of edits) {
       const prev = this.setCellRaw(r, c, v);
@@ -258,13 +498,17 @@ export class TableGridController {
     return n;
   }
 
-  clearPendingEdits() {
+  private resetEdits() {
     this.dirtyCells.clear();
     this.insertedRows = [];
     this.deletedRows.clear();
     this.undoStack = [];
     this.editingCell = null;
     this.editTargetRange = null;
+  }
+
+  clearPendingEdits() {
+    this.resetEdits();
     this.syncFormulaBar();
     this.renderVisibleRows();
     this.renderFooter();
@@ -288,14 +532,28 @@ export class TableGridController {
     this.updateLoadingOverlay();
   }
 
-  async reload(refreshSchema = false, preservePosition = false) {
+  async reload(refreshSchema = false, preservePosition = false, change?: () => void) {
+    if (this.busy) return;
+    this.commitInlineEdit();
+    if (this.pendingCount()) {
+      this.cb.onStatus("请先保存或撤销表格修改，再刷新、翻页、排序或筛选", true);
+      this.renderFooter();
+      return;
+    }
+    const before = {
+      page: this.page, pageSize: this.pageSize, sortCol: this.sortCol, sortDesc: this.sortDesc,
+      searchChips: [...this.searchChips], searchInput: this.searchInput,
+      searchField: this.searchField, searchOp: this.searchOp,
+    };
     const cfg = this.cb.getConn();
     if (!cfg) return;
+    change?.();
     const prevScrollLeft = this.viewportEl ? this.viewportEl.scrollLeft : this.savedScrollLeft;
     const prevScrollTop = this.viewportEl ? this.viewportEl.scrollTop : this.savedScrollTop;
     const prevSel = this.selection;
 
     this.loading = true;
+    this.syncBusy();
     this.lastError = null;
     this.loadLoaded = 0;
     this.loadTarget = this.pageSize;
@@ -304,7 +562,7 @@ export class TableGridController {
     this.updateLoadingOverlay();
 
     try {
-      const resp = await invoke<FetchTablePageResponse>("fetch_table_page", {
+      const fetchPage = (page: number) => invoke<FetchTablePageResponse>("fetch_table_page", {
         args: {
           tab_id: this.tabId,
           cfg,
@@ -317,12 +575,22 @@ export class TableGridController {
           mode: this.cb.getSearchMode(),
           sort_col: this.sortCol,
           sort_desc: this.sortDesc,
-          page: this.page,
+          page,
           page_size: this.pageSize,
           refresh_schema: refreshSchema,
         },
       });
+      let resp = await fetchPage(this.page);
+      // Deleting the final record on the last page may shrink the result set.
+      const lastPage = Math.max(1, Math.ceil(resp.total_count / this.pageSize));
+      if (!resp.total_loaded && this.page > lastPage) {
+        this.page = lastPage;
+        resp = await fetchPage(lastPage);
+      }
       this.loading = false;
+      this.syncBusy();
+      this.pageVersion++;
+      this.savedCells.clear();
       this.lastElapsedMs = resp.elapsed_ms;
       this.totalLoaded = resp.total_loaded;
       this.totalCount = resp.total_count;
@@ -334,20 +602,33 @@ export class TableGridController {
         this.columns.every((c, i) => c.name === resp.detail.columns[i].name);
 
       this.detail = resp.detail;
-      this.columns = resp.detail.columns;
+      const raw = resp.detail.columns;
+      const rank = new Map(this.layout?.order?.map((name,i) => [name,i]));
+      const order = raw.map((_,i) => i).sort((a,b) =>
+        (rank.get(raw[a].name) ?? raw.length) - (rank.get(raw[b].name) ?? raw.length));
+      this.source = order.some((n,i) => n !== i) ? order : [];
+      this.columns = order.map(i => raw[i]);
+      this.frozen = Math.max(0,Math.min(raw.length,this.layout?.frozen ?? 0));
       this.rowCache.clear();
       this.fetchingSlices.clear();
-      resp.rows.forEach((row, i) => this.rowCache.set(i, row));
+      resp.rows.forEach((row, i) => this.rowCache.set(i, this.project(row)));
 
       if (!this.sortCol && this.columns.length > 0) {
-        const pk = this.columns.find((c) => c.is_primary_key) ?? this.columns[0];
+        // SQLite defaults to the first column; other drivers prefer the PK.
+        const pk = cfg.kind === "Sqlite" ? raw[0]
+          : raw.find((c) => c.is_primary_key) ?? raw[0];
         this.sortCol = pk.name;
         this.sortDesc = false;
       }
 
       if (!sameCols || this.colWidths.length !== this.columns.length) {
         this.autoFitAllColumns();
+        this.columns.forEach((c,i) => {
+          const width = this.layout?.widths?.[c.name];
+          if (width && Number.isFinite(width)) this.colWidths[i] = Math.min(1000,Math.max(52,width));
+        });
       }
+      if (this.pageSize !== before.pageSize) this.rememberLayout();
 
       this.dirtyCells.clear();
       this.insertedRows = [];
@@ -382,7 +663,10 @@ export class TableGridController {
       this.renderFull();
       this.notifyInspector();
     } catch (err) {
+      if (this.loading) Object.assign(this, before);
       this.loading = false;
+      this.syncBusy();
+      this.renderFooter();
       this.lastError = String(err);
       this.updateLoadingOverlay();
       this.cb.onStatus(`查询表数据失败: ${err}`, true);
@@ -418,6 +702,7 @@ export class TableGridController {
     if (!col) return;
     const w = this.computeFitWidth(ci, col);
     this.colWidths[ci] = w;
+    this.rememberLayout();
     this.renderGridHeader();
     this.renderVisibleRows();
     this.cb.onStatus(`已自适应列「${col.name}」宽度 (${w}px)`);
@@ -426,7 +711,7 @@ export class TableGridController {
   computeFitWidth(ci: number, col: ColumnInfo): number {
     // Measure exact header text + up to 300 loaded/inserted rows using Canvas measureText (ignoring comments!)
     const headerTitle = `${col.is_primary_key ? "PK " : ""}${col.name}`;
-    let maxPx = this.measureTextPx(headerTitle, '500 12px "Microsoft YaHei UI", "Segoe UI", sans-serif') + 38;
+    let maxPx = this.measureTextPx(headerTitle, '500 12px "Microsoft YaHei UI", "Segoe UI", sans-serif') + 53;
     const total = this.totalDisplayRows();
     const sampleN = Math.min(total, 300);
     for (let r = 0; r < sampleN; r++) {
@@ -440,6 +725,7 @@ export class TableGridController {
   }
 
   private detachWindowListeners() {
+    this.cancelHeaderDrag?.();
     if (this.boundMouseMove) {
       window.removeEventListener("mousemove", this.boundMouseMove);
       this.boundMouseMove = null;
@@ -533,6 +819,7 @@ export class TableGridController {
         this.openColumnPicker(btn);
       } else if (act === "autofit") {
         this.autoFitAllColumns();
+        this.rememberLayout();
         this.renderGridHeader();
         this.renderVisibleRows();
         this.cb.onStatus("已按内容自适应全部列宽");
@@ -610,12 +897,13 @@ export class TableGridController {
       rBtn.className = "btn btn-sm";
       rBtn.textContent = "重置";
       rBtn.onclick = () => {
-        this.searchInput = "";
-        this.searchChips = [];
-        this.searchField = "all";
-        this.searchOp = "Smart";
-        this.page = 1;
-        void this.reload(false);
+        void this.reload(false, false, () => {
+          this.searchInput = "";
+          this.searchChips = [];
+          this.searchField = "all";
+          this.searchOp = "Smart";
+          this.page = 1;
+        });
       };
       sb.appendChild(rBtn);
 
@@ -641,9 +929,10 @@ export class TableGridController {
           const fLbl = chip.field_label || (chip.field === "all" ? "全部字段" : chip.field);
           el.innerHTML = `<span>${escapeHtml(fLbl)} ${escapeHtml(opLabel)} ${escapeHtml(chip.keyword)}</span><button title="移除">×</button>`;
           el.querySelector("button")!.onclick = () => {
-            this.searchChips.splice(idx, 1);
-            this.page = 1;
-            void this.reload(false);
+            void this.reload(false, false, () => {
+              this.searchChips.splice(idx, 1);
+              this.page = 1;
+            });
           };
           chipsBar.appendChild(el);
         });
@@ -737,36 +1026,87 @@ export class TableGridController {
     this.bindGridInteractions(vp);
     root.appendChild(vp);
 
-    // 4b. Optional Multiline Cell Drawer
+    // 4b. Optional Multiline Cell Drawer (Text / JSON / Hex Inspector with BLOB protection)
     this.drawerTextareaEl = null;
     if (this.showCellDrawer) {
       const drawer = document.createElement("div");
       drawer.style.cssText =
-        "height:94px;border-top:1px solid var(--border);padding:6px 10px;display:flex;gap:8px;background:var(--bg-panel);flex-shrink:0";
+        "height:126px;border-top:1px solid var(--border);padding:6px 10px;display:flex;flex-direction:column;gap:5px;background:var(--bg-panel);flex-shrink:0";
+      const focusCell = this.selection ? this.getCell(this.selection.focus.row, this.selection.focus.col) : undefined;
+      const isBlob = cellIsBytes(focusCell);
+      if (isBlob && this.drawerMode !== "hex") this.drawerMode = "hex";
+
+      const bar = document.createElement("div");
+      bar.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap";
+      const modeGroup = document.createElement("div");
+      modeGroup.className = "nc-pill-group";
+      const modes: ["text" | "json" | "hex", string][] = [
+        ["text", "文本"],
+        ["json", "JSON 格式化"],
+        ["hex", "十六进制 (Hex)"],
+      ];
+      for (const [m, lbl] of modes) {
+        const b = document.createElement("button");
+        b.className = this.drawerMode === m ? "active" : "";
+        b.textContent = lbl;
+        b.onclick = () => {
+          this.drawerMode = m;
+          this.renderFull();
+        };
+        modeGroup.appendChild(b);
+      }
+      bar.appendChild(modeGroup);
+      if (isBlob) {
+        const badge = document.createElement("span");
+        badge.className = "nc-kind-pill";
+        badge.textContent = `只读二进制 · ${Math.floor(cellBytesHex(focusCell).length / 2)} 字节`;
+        bar.appendChild(badge);
+      }
+
+      const bodyRow = document.createElement("div");
+      bodyRow.style.cssText = "flex:1;min-height:0;display:flex;gap:8px";
       const ta = document.createElement("textarea");
       this.drawerTextareaEl = ta;
       ta.style.cssText =
         "flex:1;resize:none;border:1px solid var(--border);border-radius:5px;padding:6px;font-family:var(--font-mono);font-size:12px;background:var(--bg-canvas);outline:none";
-      const focusVal = this.selection ? cellText(this.getCell(this.selection.focus.row, this.selection.focus.col)) : "";
-      ta.value = focusVal;
+      const focusVal = cellText(focusCell);
+      if (this.drawerMode === "hex") {
+        ta.readOnly = true;
+        ta.value = isBlob ? formatHexDumpFromHex(cellBytesHex(focusCell)) : formatHexDumpFromText(focusVal);
+      } else if (this.drawerMode === "json") {
+        ta.readOnly = isBlob;
+        try {
+          ta.value = focusVal.trim() ? JSON.stringify(JSON.parse(focusVal), null, 2) : "";
+        } catch {
+          ta.value = focusVal;
+        }
+      } else {
+        ta.readOnly = isBlob;
+        ta.value = focusVal;
+      }
+
       const side = document.createElement("div");
       side.style.cssText = "display:flex;flex-direction:column;gap:5px";
       const ok = document.createElement("button");
       ok.className = "btn btn-sm btn-primary";
       ok.textContent = "写入选区";
+      ok.disabled = isBlob || this.drawerMode === "hex";
       ok.onclick = () => this.applyFormulaValue(makeCellText(ta.value));
       const fmtJson = document.createElement("button");
       fmtJson.className = "btn btn-sm";
-      fmtJson.textContent = "格式化 JSON";
+      fmtJson.textContent = this.drawerMode === "json" ? "压缩 JSON" : "格式化 JSON";
+      fmtJson.disabled = isBlob || this.drawerMode === "hex";
       fmtJson.onclick = () => {
         try {
-          ta.value = JSON.stringify(JSON.parse(ta.value), null, 2);
+          const parsed = JSON.parse(ta.value);
+          ta.value = this.drawerMode === "json" ? JSON.stringify(parsed) : JSON.stringify(parsed, null, 2);
         } catch {
           this.cb.onStatus("当前内容不是合法 JSON", true);
         }
       };
       side.append(ok, fmtJson);
-      drawer.append(ta, side);
+      bodyRow.append(ta, side);
+      drawer.append(bar, bodyRow);
       root.appendChild(drawer);
     }
 
@@ -844,6 +1184,7 @@ export class TableGridController {
     this.lastSizerH = -1;
 
     this.rootEl.appendChild(root);
+    this.syncBusy();
     this.renderGridHeader();
     // Restore exact horizontal & vertical scroll position before rendering visible rows!
     const targetL = this.savedScrollLeft;
@@ -866,27 +1207,28 @@ export class TableGridController {
   }
 
   private pushCurrentChipAndReload() {
-    const kw = this.searchInput.trim();
-    const opMeta = FILTER_OPERATORS.find((o) => o.id === this.searchOp);
-    if (kw || (opMeta && !opMeta.needsValue)) {
-      if (this.searchChips.length < 16) {
-        const exists = this.searchChips.some(
-          (c) => c.field === this.searchField && c.op === this.searchOp && c.keyword === kw
-        );
-        if (!exists) {
-          const field_label = this.searchField === "all" ? "全部字段" : this.searchField;
-          this.searchChips.push({
-            field: this.searchField,
-            field_label,
-            op: this.searchOp,
-            keyword: kw,
-          });
+    void this.reload(false, false, () => {
+      const kw = this.searchInput.trim();
+      const opMeta = FILTER_OPERATORS.find((o) => o.id === this.searchOp);
+      if (kw || (opMeta && !opMeta.needsValue)) {
+        if (this.searchChips.length < 16) {
+          const exists = this.searchChips.some(
+            (c) => c.field === this.searchField && c.op === this.searchOp && c.keyword === kw
+          );
+          if (!exists) {
+            const field_label = this.searchField === "all" ? "全部字段" : this.searchField;
+            this.searchChips.push({
+              field: this.searchField,
+              field_label,
+              op: this.searchOp,
+              keyword: kw,
+            });
+          }
         }
+        this.searchInput = "";
       }
-      this.searchInput = "";
-    }
-    this.page = 1;
-    void this.reload(false);
+      this.page = 1;
+    });
   }
 
   private hasAnyComment(): boolean {
@@ -911,14 +1253,15 @@ export class TableGridController {
   }
 
   private toggleSortColumn(colName: string) {
-    if (this.sortCol === colName) {
-      this.sortDesc = !this.sortDesc;
-    } else {
-      this.sortCol = colName;
-      this.sortDesc = false;
-    }
-    this.page = 1;
-    void this.reload(false);
+    void this.reload(false, false, () => {
+      if (this.sortCol === colName) {
+        this.sortDesc = !this.sortDesc;
+      } else {
+        this.sortCol = colName;
+        this.sortDesc = false;
+      }
+      this.page = 1;
+    });
   }
 
   private syncHeaderSelectionClasses() {
@@ -1018,6 +1361,7 @@ export class TableGridController {
   }
 
   private renderGridHeader() {
+    this.cancelHeaderDrag?.();
     if (!this.headerEl || !this.viewportEl) return;
     const visCols = this.visibleColIndices();
     const headerH = this.hasAnyComment() ? 38 : 28;
@@ -1068,7 +1412,7 @@ export class TableGridController {
       cell.className = `tv-col-hdr${sortCls}${colSelCls}`;
       cell.style.width = `${w}px`;
       cell.dataset.col = String(ci);
-      cell.title = `${col.name} (${col.data_type})${col.comment ? `\n注释: ${col.comment}` : ""}\n单击选中整列（支持 Shift / 拖拽多选列）\n点击右侧排序图标或双击表头排序 · 双击列边框自适应列宽 · 右键更多`;
+      cell.title = `${col.name} (${col.data_type})${col.comment ? `\n注释: ${col.comment}` : ""}\n按住列名左右拖动换位 · 单击选列 · Shift 拖动多选\n点击右侧排序图标或双击表头排序 · 双击列边框自适应列宽 · 右键更多`;
 
       const inner = document.createElement("div");
       inner.className = "tv-col-hdr-inner";
@@ -1102,9 +1446,9 @@ export class TableGridController {
       });
       cell.appendChild(sortBtn);
 
-      // Single-click / drag header body -> select entire column(s)!
+      cell.addEventListener("pointerdown", e => this.beginHeaderDrag(e, cell, ci));
       cell.addEventListener("mousedown", (e) => {
-        if (e.button !== 0) return;
+        if (e.button !== 0 || !e.shiftKey) return;
         const t = e.target as HTMLElement;
         if (t.closest(".tv-col-resizer") || t.closest(".tv-sort-btn")) return;
         e.preventDefault();
@@ -1151,6 +1495,12 @@ export class TableGridController {
         this.autoFitColumn(ci);
       });
       cell.appendChild(resizer);
+      this.pin(cell,ci,true);
+      const handle = document.createElement("span");
+      handle.className = "tv-col-grip";
+      handle.textContent = "⠿";
+      handle.title = "按住此处或列名左右拖动换位";
+      cell.prepend(handle);
       this.headerEl.appendChild(cell);
     }
   }
@@ -1183,6 +1533,7 @@ export class TableGridController {
       const w = this.colWidths[ci] ?? 120;
       const val = this.getCell(r, ci);
       const isNull = cellIsNull(val);
+      const isBlob = cellIsBytes(val);
       const isDirty = !isIns && this.dirtyCells.has(`${r}:${ci}`);
       const isSaved = !isIns && !isDirty && this.savedCells.has(`${r}:${ci}`);
       const inSel = selB !== null && r >= selB[0] && r <= selB[1] && ci >= selB[2] && ci <= selB[3];
@@ -1190,8 +1541,9 @@ export class TableGridController {
       const isEditing = this.editingCell?.row === r && this.editingCell?.col === ci;
 
       const cellEl = document.createElement("div");
-      cellEl.className = `tv-cell align-${align}${isNull ? " null-val" : ""}${isDirty ? " dirty" : ""}${isSaved ? " saved" : ""}${inSel ? " sel" : ""}${isFocus ? " focus" : ""}`;
+      cellEl.className = `tv-cell align-${align}${isNull ? " null-val" : ""}${isBlob ? " blob-val" : ""}${isDirty ? " dirty" : ""}${isSaved ? " saved" : ""}${inSel ? " sel" : ""}${isFocus ? " focus" : ""}`;
       cellEl.style.width = `${w}px`;
+      this.pin(cellEl,ci,false);
       cellEl.dataset.row = String(r);
       cellEl.dataset.col = String(ci);
 
@@ -1295,20 +1647,33 @@ export class TableGridController {
     const endRow = Math.min(totalRows, Math.ceil((scrollTop + vpH) / ROW_H) + 10);
 
     // Fetch missing slices lazily for massive (>5k) pages!
-    if (this.streamingPaged) {
+    if (this.streamingPaged && !this.loading) {
       const blockStart = Math.floor(startRow / 500) * 500;
       const blockEnd = Math.floor(Math.max(0, endRow - 1) / 500) * 500;
+      // Evict whole cold slices only. Never invalidate rows referenced by edits or undo.
+      if (this.rowCache.size > 12000 && !this.pendingCount() && !this.undoStack.length && !this.editingCell) {
+        for (const r of this.rowCache.keys()) {
+          if (r < blockStart - 2000 || r >= blockEnd + 2500) this.rowCache.delete(r);
+        }
+      }
       for (let b = blockStart; b <= blockEnd; b += 500) {
         if (b < this.totalLoaded && !this.rowCache.has(b) && !this.fetchingSlices.has(b)) {
+          const version = this.pageVersion;
           this.fetchingSlices.add(b);
           void invoke<CellValue[][]>("get_table_rows_slice", {
             tabId: this.tabId,
             start: b,
             count: 500,
           }).then((slice) => {
-            slice.forEach((row, idx) => this.rowCache.set(b + idx, row));
+            if (version !== this.pageVersion) return;
+            if (!slice.length) throw new Error("数据缓存已失效，请刷新表格");
+            slice.forEach((row, idx) => this.rowCache.set(b + idx, this.project(row)));
             this.fetchingSlices.delete(b);
             this.renderVisibleRows(true);
+          }).catch((err) => {
+            if (version !== this.pageVersion) return;
+            this.fetchingSlices.delete(b);
+            this.cb.onStatus(`加载数据行失败: ${err}`, true);
           });
         }
       }
@@ -1576,6 +1941,11 @@ export class TableGridController {
     const onMouseUp = () => {
       if (this.dragMode === "none") return;
       const prevMode = this.dragMode;
+      if (prevMode === "resize" && this.resizeMoved) {
+        this.rememberLayout();
+        this.renderGridHeader();
+        this.renderVisibleRows();
+      }
       const moved = this.dragMoved;
       if (prevMode === "fill" && this.selection && this.fillTarget) {
         const n = this.applyFillHandle(this.selection, this.fillTarget);
@@ -1675,6 +2045,11 @@ export class TableGridController {
   }
 
   startInlineEdit(cell: CellCoord, initialText: string) {
+    const curVal = this.getCell(cell.row, cell.col);
+    if (cellIsBytes(curVal)) {
+      this.cb.onStatus("二进制 (BLOB / BYTEA) 字段受只读保护，防止文本覆盖破坏原数据；可点击「单元格编辑」查看十六进制 Hex", true);
+      return;
+    }
     const target = this.selection ?? { anchor: cell, focus: cell };
     const tb = this.selectionBounds(target);
     let editCell = { ...cell };
@@ -1782,10 +2157,21 @@ export class TableGridController {
     return this.applyBatchCellEdits(edits);
   }
 
+  private rangeLoaded(start: number, end: number): boolean {
+    for (let r = start; r <= end && r < this.totalLoaded; r++) {
+      if (!this.rowCache.has(r)) {
+        this.cb.onStatus("选区包含未加载的行，请加载后重试", true);
+        return false;
+      }
+    }
+    return true;
+  }
+
   private async copySelectionToClipboard() {
     const b = this.selectionBounds();
     if (!b) return;
     const [r0, r1, c0, c1] = b;
+    if (!this.rangeLoaded(r0, r1)) return;
     const lines: string[] = [];
     for (let r = r0; r <= r1; r++) {
       const rowVals: string[] = [];
@@ -1814,6 +2200,8 @@ export class TableGridController {
     const b = this.selectionBounds();
     const visCols = this.visibleColIndices();
     const startR = b ? b[0] : 0;
+    if (this.busy || !this.rangeLoaded(startR, startR + grid.length - 1)) return;
+    if (startR < this.totalLoaded && !this.hasRowKey()) return;
     const isFullRowPaste = grid[0].length >= visCols.length && grid[0].length > 1;
     const startVisIdx = isFullRowPaste && startR >= this.totalLoaded
       ? 0
@@ -1878,19 +2266,59 @@ export class TableGridController {
     const [r0, r1, c0, c1] = b;
     this.coordEl.textContent =
       r0 === r1 && c0 === c1 ? `R${r0 + 1}C${c0 + 1}` : `R${r0 + 1}:${r1 + 1} C${c0 + 1}:${c1 + 1}`;
-    const txt = cellText(this.getCell(this.selection!.focus.row, this.selection!.focus.col));
-    this.fxInputEl.value = txt;
-    if (this.drawerTextareaEl) this.drawerTextareaEl.value = txt;
+    const focusCell = this.getCell(this.selection!.focus.row, this.selection!.focus.col);
+    const txt = cellText(focusCell);
+    this.fxInputEl.value = cellIsBytes(focusCell) ? cellDisplay(focusCell) : txt;
+    this.fxInputEl.readOnly = cellIsBytes(focusCell);
+    if (this.drawerTextareaEl) {
+      if (this.drawerMode === "hex" || cellIsBytes(focusCell)) {
+        this.drawerTextareaEl.readOnly = true;
+        this.drawerTextareaEl.value = cellIsBytes(focusCell)
+          ? formatHexDumpFromHex(cellBytesHex(focusCell))
+          : formatHexDumpFromText(txt);
+      } else if (this.drawerMode === "json") {
+        this.drawerTextareaEl.readOnly = false;
+        try {
+          this.drawerTextareaEl.value = txt.trim() ? JSON.stringify(JSON.parse(txt), null, 2) : "";
+        } catch {
+          this.drawerTextareaEl.value = txt;
+        }
+      } else {
+        this.drawerTextareaEl.readOnly = false;
+        this.drawerTextareaEl.value = txt;
+      }
+    }
   }
 
-  private buildChangeSet(): BatchChangeSet {
+  private hasRowKey(): boolean {
+    if (this.columns.some(c => c.is_primary_key)) return true;
+    this.cb.onStatus("未识别到主键，无法唯一定位记录。表格仅支持查询和新增。", true);
+    return false;
+  }
+
+  private buildChangeSet(): BatchChangeSet | null {
+    const targets = new Set(this.deletedRows);
+    for (const key of this.dirtyCells.keys()) targets.add(Number(key.split(":")[0]));
+    for (const r of targets) {
+      if (this.rowCache.get(r)?.length !== this.columns.length) {
+        this.cb.onStatus(`第 ${r + 1} 行尚未完整加载，无法定位原记录，请加载后重试`, true);
+        return null;
+      }
+    }
     const pkIndices = this.columns
       .map((c, i) => (c.is_primary_key ? i : -1))
       .filter((i) => i >= 0);
-    const locator = pkIndices.length > 0 ? pkIndices : this.columns.map((_, i) => i);
+    if (targets.size && !this.hasRowKey()) return null;
+    for (const r of targets) {
+      if (pkIndices.some(ci => cellIsNull(this.rowCache.get(r)![ci]))) {
+        this.cb.onStatus("原记录主键包含 NULL，无法唯一定位记录", true);
+        return null;
+      }
+    }
 
     const rowPk = (r: number): [string, CellValue][] =>
-      locator.map((ci) => [this.columns[ci].name, this.rowCache.get(r)?.[ci] ?? "Null"]);
+      [...pkIndices].sort((a,b) => (this.source[a] ?? a) - (this.source[b] ?? b))
+        .map((ci) => [this.columns[ci].name, this.rowCache.get(r)![ci]]);
 
     const byRow = new Map<number, Record<string, CellValue>>();
     for (const [k, val] of this.dirtyCells.entries()) {
@@ -1898,7 +2326,7 @@ export class TableGridController {
       const r = Number(rs);
       const c = Number(cs);
       if (this.deletedRows.has(r)) continue;
-      if (!byRow.has(r)) byRow.set(r, {});
+      if (!byRow.has(r)) byRow.set(r, Object.create(null));
       byRow.get(r)![this.columns[c].name] = val;
     }
 
@@ -1911,9 +2339,9 @@ export class TableGridController {
     return {
       schema: this.schema,
       table: this.table,
-      columns: this.columns,
+      columns: this.original(this.columns),
       updates,
-      inserts: this.insertedRows,
+      inserts: this.insertedRows.map(row => this.original(row)),
       deletes,
     };
   }
@@ -1924,7 +2352,7 @@ export class TableGridController {
       .filter((i) => i >= 0);
     if (pkIndices.length === 0) return `#${r}`;
     const row = this.rowCache.get(r);
-    return pkIndices.map((ci) => `${ci}=${cellDisplay(row?.[ci])}`).join("|");
+    return JSON.stringify(pkIndices.map(ci => row?.[ci]));
   }
 
   saveFromShortcut() {
@@ -1936,13 +2364,38 @@ export class TableGridController {
     }
   }
 
+  private refreshSavedRows(patch: [number, CellValue[]][]) {
+    // Ignore late slices from before COMMIT. Future slices read the patched Rust cache.
+    this.pageVersion++;
+    this.fetchingSlices.clear();
+    this.savedCells = new Set(this.dirtyCells.keys());
+    this.resetEdits();
+    this.rowsLayerEl?.querySelectorAll(".tv-cell.saved").forEach(el => el.classList.remove("saved"));
+    const visible = this.visibleColIndices();
+    const width = 44 + visible.reduce((w, i) => w + (this.colWidths[i] ?? 120), 0);
+    const bounds = this.selectionBounds();
+    for (const [r, row] of patch) {
+      this.rowCache.set(r, this.project(row));
+      const old = this.renderedRowEls.get(r);
+      if (!old || !this.mounted) continue;
+      const next = this.buildRowElement(r, visible, width, this.cb.getCellAlign(), bounds);
+      old.replaceWith(next);
+      this.renderedRowEls.set(r, next);
+    }
+    this.syncFormulaBar();
+    if (this.mounted && this.streamingPaged) this.renderVisibleRows(false);
+    this.renderFooter();
+  }
+
   async commitBatchToDb() {
+    if (this.busy) return;
     this.commitInlineEdit();
     const cfg = this.cb.getConn();
     if (!cfg) return;
     if (this.pendingCount() === 0) return;
 
     const changes = this.buildChangeSet();
+    if (!changes) return;
     const dirtyList: [number, number, CellValue][] = [];
     // Snapshot row identities + edited column indices so saved dashed borders persist after reload!
     const savedByRowId = new Map<string, number[]>();
@@ -1951,7 +2404,7 @@ export class TableGridController {
       const [rs, cs] = k.split(":");
       const r = Number(rs);
       const c = Number(cs);
-      dirtyList.push([r, c, v]);
+      dirtyList.push([r, this.source[c] ?? c, v]);
       if (!this.deletedRows.has(r)) {
         const idKey = this.rowIdentityKey(r);
         if (!savedByRowId.has(idKey)) savedByRowId.set(idKey, []);
@@ -1961,7 +2414,10 @@ export class TableGridController {
       }
     }
 
+    let committed = false;
     try {
+      this.saving = true;
+      this.syncBusy();
       const resp = await invoke<BatchApplyResponse>("apply_table_batch", {
         tabId: this.tabId,
         cfg,
@@ -1970,14 +2426,26 @@ export class TableGridController {
         deletedRowIndices: Array.from(this.deletedRows),
         dirtyCellsList: dirtyList,
       });
+      committed = true;
+      if (resp.refreshed_rows?.length && resp.refreshed_rows.length === changes.updates.length &&
+          !changes.inserts.length && !changes.deletes.length) {
+        this.refreshSavedRows(resp.refreshed_rows);
+        this.cb.onBatchCommitted(resp, this.schema, this.table);
+        return;
+      }
       this.clearPendingEdits();
       this.cb.onBatchCommitted(resp, this.schema, this.table);
+      this.saving = false;
       await this.reload(false, true);
+      if (this.lastError) {
+        this.cb.onStatus(`写入已成功，刷新失败，请手动刷新：${this.lastError}`, true);
+        return;
+      }
 
       // Highlight just-saved cells with emerald dashed borders!
       this.savedCells.clear();
       const hasPk = this.columns.some((c) => c.is_primary_key);
-      for (let r = 0; r < this.totalLoaded; r++) {
+      for (const r of this.rowCache.keys()) {
         const cols = hasPk ? savedByRowId.get(this.rowIdentityKey(r)) : savedByRowIdx.get(r);
         if (cols) {
           for (const c of cols) this.savedCells.add(`${r}:${c}`);
@@ -1986,7 +2454,10 @@ export class TableGridController {
       this.renderVisibleRows();
       this.renderFooter();
     } catch (err) {
-      this.cb.onStatus(`批量写入失败: ${err}`, true);
+      this.cb.onStatus(committed ? `已写入，界面更新失败，请刷新：${err}` : `批量写入失败: ${err}`, true);
+    } finally {
+      this.saving = false;
+      this.syncBusy();
     }
   }
 
@@ -2012,6 +2483,7 @@ export class TableGridController {
       `;
       this.actionBarEl.querySelectorAll("button").forEach((btn) => {
         btn.onclick = () => {
+          if (this.busy) return;
           const f = btn.dataset.f;
           if (f === "add") {
             const newRow = this.columns.map(() => "Null" as CellValue);
@@ -2025,6 +2497,7 @@ export class TableGridController {
           } else if (f === "del") {
             const sb = this.selectionBounds();
             if (!sb) return;
+            if (sb[0] < this.totalLoaded && !this.hasRowKey()) return;
             const insToRm: number[] = [];
             for (let r = sb[0]; r <= sb[1]; r++) {
               if (r < this.totalLoaded) {
@@ -2052,7 +2525,6 @@ export class TableGridController {
           } else if (f === "discard") {
             this.clearPendingEdits();
           } else if (f === "refresh") {
-            this.savedCells.clear();
             void this.reload(true, true);
           }
         };
@@ -2074,39 +2546,27 @@ export class TableGridController {
       this.pageRightEl.querySelectorAll("button").forEach((btn) => {
         btn.onclick = () => {
           const f = btn.dataset.f;
-          if (f === "first") {
-            this.savedCells.clear();
-            this.page = 1;
-            void this.reload(false);
-          } else if (f === "prev") {
-            this.savedCells.clear();
-            this.page = Math.max(1, this.page - 1);
-            void this.reload(false);
-          } else if (f === "next") {
-            this.savedCells.clear();
-            this.page = Math.min(totalPages, this.page + 1);
-            void this.reload(false);
-          } else if (f === "last") {
-            this.savedCells.clear();
-            this.page = totalPages;
-            void this.reload(false);
-          } else if (f === "psize-pop") {
-            this.openPageSizeMenu(btn);
-          }
+          if (f === "psize-pop") return this.openPageSizeMenu(btn);
+          const target = f === "first" ? 1 : f === "prev" ? this.page - 1
+            : f === "next" ? this.page + 1 : totalPages;
+          void this.reload(false, false, () => {
+            this.page = Math.max(1, Math.min(totalPages, target));
+          });
         };
       });
 
       const psInput = this.pageRightEl.querySelector<HTMLInputElement>('[data-f="psize"]');
       if (psInput) {
         const commitPs = () => {
-          const parsed = parseInt(psInput.value.trim(), 10);
-          if (!Number.isNaN(parsed)) {
+          const raw = psInput.value.trim();
+          const parsed = Number(raw);
+          if (/^[0-9]+$/.test(raw) && Number.isSafeInteger(parsed) && parsed > 0) {
             const clamped = Math.max(500, Math.min(500_000, parsed));
             if (clamped !== this.pageSize) {
-              this.savedCells.clear();
-              this.pageSize = clamped;
-              this.page = 1;
-              void this.reload(false);
+              void this.reload(false, false, () => {
+                this.pageSize = clamped;
+                this.page = 1;
+              });
               return;
             }
           }
@@ -2155,15 +2615,16 @@ export class TableGridController {
     const menu = document.createElement("div");
     menu.className = "nc-popup-menu";
     menu.style.minWidth = "112px";
-    for (const sz of [500, 1000, 2000, 5000]) {
+    for (const sz of [...new Set([500, 1000, 2000, 5000, this.pageSize])].sort((a, b) => a - b)) {
       const btn = document.createElement("button");
       btn.className = `nc-popup-item centered${this.pageSize === sz ? " active" : ""}`;
       btn.textContent = `${sz} 条/页`;
       btn.onclick = () => {
         menu.remove();
-        this.pageSize = sz;
-        this.page = 1;
-        void this.reload(false);
+        void this.reload(false, false, () => {
+          this.pageSize = sz;
+          this.page = 1;
+        });
       };
       menu.appendChild(btn);
     }
@@ -2252,14 +2713,29 @@ export class TableGridController {
     setTimeout(() => window.addEventListener("mousedown", dismiss), 0);
   }
 
+  private columnMoveItems(ci: number): [string, () => void][] {
+    const visible = this.visibleColIndices();
+    const pos = visible.indexOf(ci);
+    const items: [string, () => void][] = [];
+    if (pos > 0) items.push(["向左移动一列", () => this.reorder(ci, visible[pos - 1])]);
+    if (pos + 1 < visible.length) items.push(["向右移动一列", () => this.reorder(ci, visible[pos + 1])]);
+    return items;
+  }
+
   private openHeaderContextMenu(x: number, y: number, ci: number, col: ColumnInfo) {
     document.querySelectorAll(".nc-popup-menu").forEach((m) => m.remove());
     const menu = document.createElement("div");
     menu.className = "nc-popup-menu";
     const items: [string, () => void][] = [
+      [this.frozen === ci+1 ? "取消冻结" : "冻结至此列", () => {
+        this.frozen = this.frozen === ci+1 ? 0 : ci+1;
+        this.rememberLayout();
+        this.renderFull();
+      }],
+      ...this.columnMoveItems(ci),
       ["选中整列", () => this.selectColumnRange(ci, ci)],
-      ["升序排列 (ASC ↑)", () => { this.sortCol = col.name; this.sortDesc = false; this.page = 1; void this.reload(false); }],
-      ["降序排列 (DESC ↓)", () => { this.sortCol = col.name; this.sortDesc = true; this.page = 1; void this.reload(false); }],
+      ["升序排列 (ASC ↑)", () => void this.reload(false, false, () => { this.sortCol = col.name; this.sortDesc = false; this.page = 1; })],
+      ["降序排列 (DESC ↓)", () => void this.reload(false, false, () => { this.sortCol = col.name; this.sortDesc = true; this.page = 1; })],
       ["自适应当前列宽", () => this.autoFitColumn(ci)],
       ["隐藏当前列", () => {
         if (this.columns.length - this.hiddenCols.size <= 1) return;
@@ -2327,7 +2803,7 @@ export class TableGridController {
       }],
       ["标记删除选中行", () => {
         const b = this.selectionBounds();
-        if (!b) return;
+        if (!b || !this.hasRowKey()) return;
         for (let row = b[0]; row <= b[1]; row++) {
           if (row < this.totalLoaded) this.deletedRows.add(row);
         }
@@ -2354,6 +2830,9 @@ export class TableGridController {
   private async handleImport() {
     if (this.columns.length === 0) return;
     try {
+      if (this.busy) return;
+      this.importing = true;
+      this.syncBusy();
       const rows = await invoke<CellValue[][] | null>("import_table_file", { columns: this.columns });
       if (!rows || rows.length === 0) return;
       for (const r of rows) this.insertedRows.push(r);
@@ -2362,6 +2841,9 @@ export class TableGridController {
       this.cb.onStatus(`已载入 ${rows.length} 行待导入数据（绿色高亮），请按 Ctrl+S 批量写入数据库`);
     } catch (err) {
       this.cb.onStatus(`导入失败: ${err}`, true);
+    } finally {
+      this.importing = false;
+      this.syncBusy();
     }
   }
 
@@ -2370,6 +2852,7 @@ export class TableGridController {
     if (!cfg) return;
     this.commitInlineEdit();
     const changes = this.buildChangeSet();
+    if (!changes) return;
     try {
       const plan = await invoke<CompiledBatchPlan>("preview_batch_sql", { dbKind: cfg.kind, changes });
       const backdrop = document.createElement("div");
@@ -2532,7 +3015,10 @@ export class TableGridController {
         for (let r = rs; r < re; r++) rowIndices.push(r);
       }
       const dirtyOverlay: Record<string, CellValue> = {};
-      for (const [k, v] of this.dirtyCells.entries()) dirtyOverlay[k] = v;
+      for (const [k, v] of this.dirtyCells.entries()) {
+        const [r,c] = k.split(":").map(Number);
+        dirtyOverlay[`${r}:${this.source[c] ?? c}`] = v;
+      }
 
       try {
         const msg = await invoke<string | null>("export_table_wizard", {
@@ -2543,10 +3029,10 @@ export class TableGridController {
             table: this.table,
             format: (backdrop.querySelector('[data-f="fmt"]') as HTMLSelectElement).value,
             header_mode: (backdrop.querySelector('[data-f="hmode"]') as HTMLSelectElement).value,
-            col_indices: colIndices,
+            col_indices: colIndices.map(i => this.source[i] ?? i),
             row_indices: rowIndices,
             dirty_overlay: dirtyOverlay,
-            inserted_rows: this.insertedRows,
+            inserted_rows: this.insertedRows.map(row => this.original(row)),
             csv_delimiter: ",",
             csv_bom: (backdrop.querySelector('[data-f="bom"]') as HTMLInputElement).checked,
             json_pretty: (backdrop.querySelector('[data-f="pretty"]') as HTMLInputElement).checked,

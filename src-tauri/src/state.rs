@@ -2,7 +2,7 @@ use crate::engine::mysql::MySqlSession;
 use crate::engine::postgres::PgSession;
 use crate::engine::redis_driver::RedisSession;
 use crate::engine::ssh_tunnel::{SshFingerprint, SshTunnel};
-use crate::model::{CellValue, ConnectionConfig, TableSchemaDetail};
+use crate::model::{CellValue, ConnectionConfig, TableSchemaDetail, TlsMode};
 use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,6 +14,9 @@ struct ConnFingerprint {
     port: u16,
     username: String,
     password: String,
+    tls_mode: TlsMode,
+    tls_ca_cert: String,
+    tls_accept_invalid_certs: bool,
     ssh_enabled: bool,
     ssh: Option<SshFingerprint>,
 }
@@ -25,6 +28,9 @@ impl ConnFingerprint {
             port: cfg.port,
             username: cfg.username.clone(),
             password: cfg.password.clone(),
+            tls_mode: cfg.tls_mode,
+            tls_ca_cert: cfg.tls_ca_cert.clone(),
+            tls_accept_invalid_certs: cfg.tls_accept_invalid_certs,
             ssh_enabled: cfg.ssh_enabled,
             ssh: if cfg.ssh_enabled {
                 Some(SshFingerprint::from_cfg(cfg))
@@ -36,6 +42,11 @@ impl ConnFingerprint {
 }
 
 pub struct CachedTabData {
+    pub page_id: uuid::Uuid,
+    pub sort_index: usize,
+    pub filter_sql: Option<String>,
+    pub custom_filter: bool,
+    pub origin: (String, String, String, String), // connection, database, schema, table
     pub detail: TableSchemaDetail,
     pub rows: Vec<Vec<CellValue>>,
 }

@@ -14,6 +14,7 @@ pub fn export_to_csv(columns: &[ColumnInfo], rows: &[Vec<CellValue>], path: &Pat
             .map(|c| match c {
                 CellValue::Null => "",
                 CellValue::Text(s) => s.as_str(),
+                CellValue::Bytes(h) => h.as_str(),
             })
             .collect();
         wtr.write_record(&rec)?;
@@ -32,6 +33,7 @@ pub fn export_to_json(
         let mut obj = serde_json::Map::new();
         for (i, col) in columns.iter().enumerate() {
             let val = match row.get(i) {
+                Some(CellValue::Bytes(h)) => serde_json::Value::String(format!("0x{}", h)),
                 Some(CellValue::Text(s)) => {
                     if col.is_boolean_type() {
                         match s.to_lowercase().as_str() {
@@ -215,6 +217,7 @@ pub fn format_rows_as_tsv(columns: &[ColumnInfo], rows: &[Vec<CellValue>], inclu
                 .map(|c| match c {
                     CellValue::Null => "NULL",
                     CellValue::Text(s) => s.as_str(),
+                    CellValue::Bytes(h) => h.as_str(),
                 })
                 .collect::<Vec<_>>()
                 .join("\t"),
@@ -364,6 +367,7 @@ pub fn export_with_options(
                         .map(|c| match c {
                             CellValue::Null => "",
                             CellValue::Text(s) => s.as_str(),
+                            CellValue::Bytes(h) => h.as_str(),
                         })
                         .collect();
                     wtr.write_record(&rec)?;
@@ -383,6 +387,7 @@ pub fn export_with_options(
                         col.name.clone()
                     };
                     let val = match row.get(i) {
+                        Some(CellValue::Bytes(h)) => serde_json::Value::String(format!("0x{}", h)),
                         Some(CellValue::Text(s)) => {
                             if col.is_boolean_type() {
                                 match s.to_lowercase().as_str() {
@@ -509,6 +514,13 @@ pub fn export_to_xlsx(
         for (ci, col) in columns.iter().enumerate() {
             let cell_ref = format!("{}{}", excel_col_letter(ci), excel_row_idx);
             match row.get(ci) {
+                Some(CellValue::Bytes(h)) => {
+                    sheet_xml.push_str(&format!(
+                        "<c r=\"{}\" t=\"inlineStr\"><is><t xml:space=\"preserve\">0x{}</t></is></c>",
+                        cell_ref,
+                        xml_escape(h)
+                    ));
+                }
                 Some(CellValue::Text(s)) => {
                     let trimmed = s.trim();
                     let is_safe_num = col.is_numeric_type()

@@ -312,15 +312,14 @@ impl SqliteConn {
                             if p.is_null() {
                                 CellValue::Null
                             } else {
-                                let slice = std::slice::from_raw_parts(p, n.min(64));
-                                let hex: String =
-                                    slice.iter().map(|b| format!("{:02X}", b)).collect();
-                                let suffix = if n > 64 {
-                                    format!("... ({} bytes)", n)
-                                } else {
-                                    String::new()
-                                };
-                                CellValue::Text(format!("0x{}{}", hex, suffix))
+                                // Store lossless lowercase hex inside CellValue::Bytes (capped at 512 KB for UI safety)
+                                let slice = std::slice::from_raw_parts(p, n.min(524_288));
+                                let mut hex = String::with_capacity(slice.len() * 2);
+                                for b in slice {
+                                    use std::fmt::Write;
+                                    let _ = write!(&mut hex, "{:02x}", b);
+                                }
+                                CellValue::Bytes(hex)
                             }
                         },
                         _ => CellValue::Null,
@@ -426,6 +425,7 @@ impl SqliteConn {
             let default_value = r.get(4).and_then(|c| match c {
                 CellValue::Null => None,
                 CellValue::Text(s) => Some(s.clone()),
+                CellValue::Bytes(h) => Some(format!("X'{}'", h)),
             });
             let pk = r.get(5).map(|c| c.as_display() != "0").unwrap_or(false);
             let is_int_pk = pk && data_type.eq_ignore_ascii_case("INTEGER");
@@ -585,17 +585,8 @@ impl SqliteConn {
 
         // Default to Column 1 ASC when no explicit sort column is specified!
         let effective_sort = sort_col.or_else(|| schema.columns.first().map(|c| c.name.as_str()));
-        let order_sql = effective_sort
-            .map(|c| {
-                format!(
-                    " ORDER BY {} {}",
-                    quote_ident(c, DbKind::Sqlite),
-                    if sort_desc { "DESC" } else { "ASC" }
-                )
-            })
-            .unwrap_or_default();
-
-        let offset = page.saturating_sub(1) * page_size;
+        let order_sql = super::sql_tools::stable_order(&schema.columns, effective_sort, sort_desc, DbKind::Sqlite);
+        let offset = page.saturating_sub(1).saturating_mul(page_size);
         let target_rows = ((total.max(0) as usize).saturating_sub(offset)).min(page_size);
         on_progress(0, target_rows, "正在拉取数据...");
         let data_sql = format!(

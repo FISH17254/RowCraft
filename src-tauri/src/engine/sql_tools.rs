@@ -189,8 +189,76 @@ pub fn tokenize_sql(src: &str) -> Vec<SqlToken> {
     tokens
 }
 
+/// Parse an opening PostgreSQL dollar-quote tag (`$$` or `$tag$`) starting at `bytes[i] == b'$'`.
+fn parse_dollar_tag(bytes: &[u8], i: usize) -> Option<&[u8]> {
+    if bytes.get(i) != Some(&b'$') {
+        return None;
+    }
+    let mut j = i + 1;
+    if bytes.get(j) == Some(&b'$') {
+        return Some(&bytes[i..=j]);
+    }
+    if j < bytes.len() && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+        j += 1;
+        while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+            j += 1;
+        }
+        if bytes.get(j) == Some(&b'$') {
+            return Some(&bytes[i..=j]);
+        }
+    }
+    None
+}
+
+/// Strip leading SQL whitespace, `--` / `#` line comments, `/* ... */` block comments, and leading `(`.
+pub fn statement_returns_rows(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    loop {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i + 1 < len && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i < len && bytes[i] == b'#' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        if i < len && bytes[i] == b'(' {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    let start = i;
+    while i < len && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+        i += 1;
+    }
+    let kw = sql[start..i].to_ascii_uppercase();
+    matches!(
+        kw.as_str(),
+        "SELECT" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" | "WITH" | "TABLE" | "VALUES" | "PRAGMA"
+    )
+}
+
 /// Split a multi-statement SQL script cleanly into individual executable statements,
-/// properly respecting string literals, comments, quoted identifiers, and PG $$ blocks.
+/// properly respecting string literals, `--`/`#`/`/* */` comments, quoted identifiers,
+/// and PostgreSQL `$$` / `$tag$` dollar-quoted blocks.
 pub fn split_sql_statements(script: &str) -> Vec<String> {
     let mut out = Vec::new();
     let bytes = script.as_bytes();
@@ -200,13 +268,13 @@ pub fn split_sql_statements(script: &str) -> Vec<String> {
     let mut in_single = false;
     let mut in_double = false;
     let mut in_backtick = false;
-    let mut in_dollar = false;
+    let mut dollar_tag: Option<Vec<u8>> = None;
 
     while i < len {
         let b = bytes[i];
-        if !in_single && !in_double && !in_backtick && !in_dollar {
-            // Line comment
-            if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+        if !in_single && !in_double && !in_backtick && dollar_tag.is_none() {
+            // Line comment -- or MySQL #
+            if (b == b'-' && i + 1 < len && bytes[i + 1] == b'-') || b == b'#' {
                 while i < len && bytes[i] != b'\n' {
                     i += 1;
                 }
@@ -221,11 +289,13 @@ pub fn split_sql_statements(script: &str) -> Vec<String> {
                 i = (i + 2).min(len);
                 continue;
             }
-            // PG $$ dollar-quoted block
-            if b == b'$' && i + 1 < len && bytes[i + 1] == b'$' {
-                in_dollar = true;
-                i += 2;
-                continue;
+            // PG $$ or $tag$ dollar-quoted block
+            if b == b'$' {
+                if let Some(tag) = parse_dollar_tag(bytes, i) {
+                    i += tag.len();
+                    dollar_tag = Some(tag.to_vec());
+                    continue;
+                }
             }
             if b == b'\'' {
                 in_single = true;
@@ -273,12 +343,16 @@ pub fn split_sql_statements(script: &str) -> Vec<String> {
             }
         } else if in_backtick {
             if b == b'`' {
+                if i + 1 < len && bytes[i + 1] == b'`' {
+                    i += 2;
+                    continue;
+                }
                 in_backtick = false;
             }
-        } else if in_dollar {
-            if b == b'$' && i + 1 < len && bytes[i + 1] == b'$' {
-                in_dollar = false;
-                i += 2;
+        } else if let Some(ref tag) = dollar_tag {
+            if bytes[i..].starts_with(tag) {
+                i += tag.len();
+                dollar_tag = None;
                 continue;
             }
         }
@@ -294,45 +368,88 @@ pub fn split_sql_statements(script: &str) -> Vec<String> {
     out
 }
 
-/// Clean SQL pretty formatter (uppercases keywords and breaks major clauses onto lines).
+/// Token-aware SQL pretty formatter: uppercases SQL keywords and breaks major clauses onto lines
+/// WITHOUT ever modifying content inside string literals, quoted identifiers, or comments!
 pub fn format_sql(src: &str) -> String {
-    let major_breaks = [
-        "SELECT", "FROM", "WHERE", "LEFT JOIN", "RIGHT JOIN", "INNER JOIN", "FULL JOIN", "JOIN",
-        "GROUP BY", "HAVING", "ORDER BY", "LIMIT", "OFFSET", "UNION", "VALUES", "SET", "RETURNING",
-    ];
-    let mut normalized = String::with_capacity(src.len() + 32);
     let tokens = tokenize_sql(src);
-    let mut last_was_space = false;
+    let mut out = String::with_capacity(src.len() + 32);
+    let mut last_was_space = true;
+    let mut prev_kw = String::new();
 
-    for tok in &tokens {
+    // Precompute next non-whitespace keyword upper for compound clauses (GROUP BY, ORDER BY, LEFT JOIN...)
+    let next_word = |from: usize| -> Option<String> {
+        for t in &tokens[from..] {
+            let s = &src[t.range.clone()];
+            if t.kind == SqlTokenKind::Normal && s.chars().all(|c| c.is_whitespace()) {
+                continue;
+            }
+            return Some(s.to_ascii_uppercase());
+        }
+        None
+    };
+
+    for (idx, tok) in tokens.iter().enumerate() {
         let slice = &src[tok.range.clone()];
         match tok.kind {
-            SqlTokenKind::Keyword => {
-                normalized.push_str(&slice.to_ascii_uppercase());
-                last_was_space = false;
-            }
             SqlTokenKind::Normal if slice.chars().all(|c| c.is_whitespace()) => {
-                if !last_was_space {
-                    normalized.push(' ');
+                if !last_was_space && !out.ends_with('\n') {
+                    out.push(' ');
                     last_was_space = true;
                 }
             }
-            _ => {
-                normalized.push_str(slice);
+            SqlTokenKind::Keyword => {
+                let up = slice.to_ascii_uppercase();
+                let is_join_prefix = matches!(up.as_str(), "LEFT" | "RIGHT" | "INNER" | "FULL" | "CROSS")
+                    && next_word(idx + 1).as_deref() == Some("JOIN");
+                let is_break_kw = matches!(
+                    up.as_str(),
+                    "SELECT" | "FROM" | "WHERE" | "GROUP" | "HAVING" | "ORDER" | "LIMIT" | "OFFSET"
+                        | "UNION" | "VALUES" | "SET" | "RETURNING"
+                ) || is_join_prefix
+                    || (up == "JOIN"
+                        && !matches!(prev_kw.as_str(), "LEFT" | "RIGHT" | "INNER" | "FULL" | "CROSS" | "OUTER"));
+
+                if !out.is_empty() {
+                    if is_break_kw {
+                        while out.ends_with(' ') {
+                            out.pop();
+                        }
+                        if !out.ends_with('\n') {
+                            out.push('\n');
+                        }
+                    } else if matches!(up.as_str(), "AND" | "OR") {
+                        while out.ends_with(' ') {
+                            out.pop();
+                        }
+                        if !out.ends_with('\n') {
+                            out.push('\n');
+                        }
+                        out.push_str("  ");
+                    }
+                }
+                out.push_str(&up);
                 last_was_space = false;
+                prev_kw = up;
+            }
+            SqlTokenKind::Comment => {
+                out.push_str(slice);
+                if slice.starts_with("--") && !out.ends_with('\n') {
+                    out.push('\n');
+                    last_was_space = true;
+                } else {
+                    last_was_space = false;
+                }
+            }
+            _ => {
+                out.push_str(slice);
+                last_was_space = false;
+                if tok.kind != SqlTokenKind::Normal || !slice.chars().all(|c| c.is_whitespace()) {
+                    prev_kw.clear();
+                }
             }
         }
     }
-
-    let mut result = normalized.trim().to_string();
-    for kw in major_breaks {
-        let needle = format!(" {} ", kw);
-        let replacement = format!("\n{} ", kw);
-        result = result.replace(&needle, &replacement);
-    }
-    result = result.replace(" AND ", "\n  AND ");
-    result = result.replace(" OR ", "\n  OR ");
-    result
+    out.trim().to_string()
 }
 
 /// Suggest autocomplete items given the word prefix before the cursor + current schema tables/columns.
@@ -379,20 +496,51 @@ mod tests {
     fn test_split_sql_statements() {
         let script = r#"
             -- comment with ; inside
+            # mysql hash comment with ; inside
             SELECT 'hello;world' AS a;
+            CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $body$
+            BEGIN
+                RETURN 1;
+            END;
+            $body$;
             UPDATE users SET name = 'a''b;c' WHERE id = 1;
             SELECT 2
         "#;
         let stmts = split_sql_statements(script);
-        assert_eq!(stmts.len(), 3);
+        assert_eq!(stmts.len(), 4);
         assert!(stmts[0].contains("'hello;world'"));
-        assert!(stmts[1].contains("UPDATE users"));
-        assert_eq!(stmts[2], "SELECT 2");
+        assert!(stmts[1].contains("$body$") && stmts[1].contains("RETURN 1;"));
+        assert!(stmts[2].contains("UPDATE users"));
+        assert_eq!(stmts[3], "SELECT 2");
+    }
+
+    #[test]
+    fn test_statement_returns_rows_with_leading_comments() {
+        assert!(statement_returns_rows("-- header comment\n/* block */ SELECT 1"));
+        assert!(statement_returns_rows("# mysql comment\nSHOW TABLES;"));
+        assert!(statement_returns_rows("  (SELECT 1 UNION SELECT 2)"));
+        assert!(!statement_returns_rows("-- comment\nUPDATE users SET a = 1"));
     }
 
     #[test]
     fn test_format_sql() {
-        let formatted = format_sql("select id, name from users where id > 10 and status = 'ok' order by id desc limit 20");
-        assert!(formatted.starts_with("SELECT id, name\nFROM users\nWHERE id > 10\n  AND status = 'ok'"));
+        let formatted = format_sql("select id, name from users where id > 10 and title = 'Tom AND Jerry OR Bob' order by id desc limit 20");
+        assert!(
+            formatted.starts_with("SELECT id, name\nFROM users\nWHERE id > 10\n  AND title = 'Tom AND Jerry OR Bob'\nORDER BY id DESC\nLIMIT 20"),
+            "formatted=\n{}",
+            formatted
+        );
     }
+}
+
+// Keep equal sort values in the same deterministic order across LIMIT/OFFSET pages.
+pub fn stable_order(columns: &[crate::model::ColumnInfo], sort: Option<&str>, desc: bool,
+                    kind: crate::model::DbKind) -> String {
+    let dir = if desc { "DESC" } else { "ASC" };
+    let parts: Vec<_> = sort.into_iter()
+        .chain(columns.iter().filter(|c| c.is_primary_key && Some(c.name.as_str()) != sort)
+            .map(|c| c.name.as_str()))
+        .map(|name| format!("{} {}", super::smart_search::quote_ident(name, kind), dir))
+        .collect();
+    if parts.is_empty() { String::new() } else { format!(" ORDER BY {}", parts.join(", ")) }
 }

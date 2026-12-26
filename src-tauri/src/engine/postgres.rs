@@ -4,12 +4,46 @@ use crate::engine::sql_tools::split_sql_statements;
 use crate::model::{
     BatchChangeSet, CellValue, ColumnInfo, CompiledBatchPlan, ConnectionConfig, DbKind,
     ForeignKeyInfo, IndexInfo, QueryResultSet, SearchChip, SearchMode, TableMeta,
-    TableSchemaDetail,
+    TableSchemaDetail, TlsMode,
 };
 use anyhow::{anyhow, bail, Result};
 use futures_util::{pin_mut, StreamExt};
+use postgres_native_tls::MakeTlsConnector;
 use std::time::{Duration, Instant};
 use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
+
+fn build_pg_tls_connector(cfg: &ConnectionConfig) -> Result<MakeTlsConnector> {
+    let mut builder = native_tls::TlsConnector::builder();
+    let ca_path = cfg.tls_ca_cert.trim();
+    if !ca_path.is_empty() {
+        let pem = std::fs::read(ca_path)
+            .map_err(|e| anyhow!("读取 TLS CA 证书失败 ({}): {}", ca_path, e))?;
+        let cert = native_tls::Certificate::from_pem(&pem)
+            .map_err(|e| anyhow!("解析 TLS CA PEM 证书失败 ({}): {}", ca_path, e))?;
+        builder.add_root_certificate(cert);
+    }
+    match cfg.tls_mode {
+        TlsMode::Require | TlsMode::Prefer => {
+            // Standard libpq `require`/`prefer` encrypts transport without strict CA/hostname check
+            // (and honours explicit `tls_accept_invalid_certs` for self-signed cloud/intranet certs)
+            if cfg.tls_accept_invalid_certs || ca_path.is_empty() {
+                builder.danger_accept_invalid_certs(true);
+                builder.danger_accept_invalid_hostnames(true);
+            }
+        }
+        TlsMode::VerifyCa => {
+            builder.danger_accept_invalid_hostnames(true);
+        }
+        TlsMode::VerifyFull => {
+            // Full CA + hostname verification
+        }
+        TlsMode::Disable => {}
+    }
+    let connector = builder
+        .build()
+        .map_err(|e| anyhow!("初始化 PostgreSQL TLS 客户端失败: {}", e))?;
+    Ok(MakeTlsConnector::new(connector))
+}
 
 pub struct PgSession {
     pub client: Client,
@@ -41,56 +75,85 @@ impl PgSession {
         pg_cfg.keepalives(true);
         pg_cfg.keepalives_idle(std::time::Duration::from_secs(30));
 
-        let (client, connection) = pg_cfg
-            .connect(NoTls)
-            .await
-            .map_err(|e| {
-                if let Some(db_err) = e.as_db_error() {
+        let map_pg_err = |e: tokio_postgres::Error| {
+            if let Some(db_err) = e.as_db_error() {
+                anyhow!(
+                    "PostgreSQL 连接失败 ({}:{}/{}): [{}] {}",
+                    cfg.host,
+                    cfg.port,
+                    db,
+                    db_err.code().code(),
+                    db_err.message()
+                )
+            } else {
+                let cause = std::error::Error::source(&e)
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                if cause.to_ascii_lowercase().contains("password missing")
+                    || (cfg.password.is_empty() && e.to_string().contains("invalid configuration"))
+                {
                     anyhow!(
-                        "PostgreSQL 连接失败 ({}:{}/{}): [{}] {}",
+                        "PostgreSQL 需要数据库密码 ({}:{}/{})：请右键该连接 →「编辑连接」填写密码",
+                        cfg.host,
+                        cfg.port,
+                        db
+                    )
+                } else if !cause.is_empty() {
+                    anyhow!(
+                        "PostgreSQL 连接失败 ({}:{}/{}): {} ({})",
                         cfg.host,
                         cfg.port,
                         db,
-                        db_err.code().code(),
-                        db_err.message()
+                        e,
+                        cause
                     )
                 } else {
-                    let cause = std::error::Error::source(&e)
-                        .map(|s| s.to_string())
-                        .unwrap_or_default();
-                    if cause.to_ascii_lowercase().contains("password missing")
-                        || (cfg.password.is_empty() && e.to_string().contains("invalid configuration"))
-                    {
-                        anyhow!(
-                            "PostgreSQL 需要数据库密码 ({}:{}/{})：请右键该连接 →「编辑连接」填写密码",
-                            cfg.host,
-                            cfg.port,
-                            db
-                        )
-                    } else if !cause.is_empty() {
-                        anyhow!(
-                            "PostgreSQL 连接失败 ({}:{}/{}): {} ({})",
-                            cfg.host,
-                            cfg.port,
-                            db,
-                            e,
-                            cause
-                        )
-                    } else {
-                        anyhow!(
-                            "PostgreSQL 连接失败 ({}:{}/{}): {}",
-                            cfg.host,
-                            cfg.port,
-                            db,
-                            e
-                        )
+                    anyhow!(
+                        "PostgreSQL 连接失败 ({}:{}/{}): {}",
+                        cfg.host,
+                        cfg.port,
+                        db,
+                        e
+                    )
+                }
+            }
+        };
+
+        let client = match cfg.tls_mode {
+            TlsMode::Disable => {
+                let (c, connection) = pg_cfg.connect(NoTls).await.map_err(map_pg_err)?;
+                tokio::spawn(async move {
+                    let _ = connection.await;
+                });
+                c
+            }
+            TlsMode::Prefer => {
+                let tls = build_pg_tls_connector(cfg)?;
+                match pg_cfg.connect(tls).await {
+                    Ok((c, connection)) => {
+                        tokio::spawn(async move {
+                            let _ = connection.await;
+                        });
+                        c
+                    }
+                    Err(_) => {
+                        let (c, connection) = pg_cfg.connect(NoTls).await.map_err(map_pg_err)?;
+                        tokio::spawn(async move {
+                            let _ = connection.await;
+                        });
+                        c
                     }
                 }
-            })?;
-
-        tokio::spawn(async move {
-            let _ = connection.await;
-        });
+            }
+            TlsMode::Require | TlsMode::VerifyCa | TlsMode::VerifyFull => {
+                let tls = build_pg_tls_connector(cfg)?;
+                let (c, connection) = pg_cfg.connect(tls).await.map_err(map_pg_err)?;
+                tokio::spawn(async move {
+                    let _ = connection.await;
+                });
+                c
+            }
+        };
 
         Ok(Self {
             client,
@@ -332,6 +395,7 @@ impl PgSession {
             let default_value = r.get(3).and_then(|c| match c {
                 CellValue::Null => None,
                 CellValue::Text(s) => Some(s.clone()),
+                CellValue::Bytes(h) => Some(format!("\\x{}", h)),
             });
             let is_primary_key = r.get(4).map(|c| c.as_display() == "t" || c.as_display() == "true").unwrap_or(false);
             let comment = r.get(5).map(|c| c.as_display().to_string()).unwrap_or_default();
@@ -391,7 +455,7 @@ impl PgSession {
                     let start_v = sr.first().and_then(|c| c.as_display().parse::<i64>().ok());
                     let step_v = sr.get(1).and_then(|c| c.as_display().parse::<i64>().ok());
                     let last_v = sr.get(2).and_then(|c| match c {
-                        CellValue::Null => None,
+                        CellValue::Null | CellValue::Bytes(_) => None,
                         CellValue::Text(s) => s.parse::<i64>().ok(),
                     });
                     auto_inc_step = step_v;
@@ -636,21 +700,12 @@ impl PgSession {
         let effective_sort = sort_col
             .or_else(|| detail.columns.iter().find(|c| c.is_primary_key).map(|c| c.name.as_str()))
             .or_else(|| detail.columns.first().map(|c| c.name.as_str()));
-        let order_sql = effective_sort
-            .map(|c| {
-                format!(
-                    " ORDER BY {} {}",
-                    quote_ident(c, DbKind::Postgres),
-                    if sort_desc { "DESC" } else { "ASC" }
-                )
-            })
-            .unwrap_or_default();
-
-        let offset = page.saturating_sub(1) * page_size;
+        let order_sql = super::sql_tools::stable_order(&detail.columns, effective_sort, sort_desc, DbKind::Postgres);
+        let offset = page.saturating_sub(1).saturating_mul(page_size);
         let target_rows = ((total.max(0) as usize).saturating_sub(offset)).min(page_size);
         let data_sql = format!(
             "SELECT * FROM {}{}{} LIMIT {} OFFSET {};",
-            tbl_ref, where_sql, order_sql, page_size, offset
+            tbl_ref, where_sql, order_sql, page_size.saturating_add(1), offset
         );
         on_progress(0, target_rows, "正在流式拉取数据...");
 
@@ -660,11 +715,27 @@ impl PgSession {
                 on_progress(loaded, target, "正在流式拉取数据...");
             })
             .await?;
-        if page == 1 && rs.rows.len() < page_size {
-            total = rs.rows.len() as i64;
+        // Statistics can underestimate large tables. Probe one extra row to keep Next usable.
+        if rs.rows.len() > page_size {
+            rs.rows.truncate(page_size);
+            total = total.max(offset.saturating_add(page_size).saturating_add(1) as i64);
+        } else if !rs.rows.is_empty() || page == 1 {
+            total = offset.saturating_add(rs.rows.len()) as i64;
         }
         if rs.columns.len() == detail.columns.len() {
             rs.columns = detail.columns.clone();
+            // Protect PostgreSQL `bytea` binary columns from accidental text corruption
+            for (ci, col) in detail.columns.iter().enumerate() {
+                if col.is_binary_type() {
+                    for row in &mut rs.rows {
+                        if let Some(CellValue::Text(s)) = row.get(ci) {
+                            if let Some(hex) = s.strip_prefix("\\x") {
+                                row[ci] = CellValue::Bytes(hex.to_ascii_lowercase());
+                            }
+                        }
+                    }
+                }
+            }
         }
         rs.total_count = Some(total);
         Ok((detail, rs, where_clause))

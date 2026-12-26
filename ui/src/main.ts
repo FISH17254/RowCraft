@@ -2,7 +2,7 @@ import "./styles.css";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ICONS } from "./icons";
-import { TableGridController } from "./grid";
+import { type GridLayout, TableGridController, canCloseGrids } from "./grid";
 import { SqlEditorController, setSqlAutocompleteContext } from "./sql-editor";
 import { TableDesignerController } from "./designer";
 import { RedisViewController } from "./redis-view";
@@ -18,6 +18,7 @@ import {
   TableLoadProgressPayload,
   TableMeta,
   TableSchemaDetail,
+  TlsMode,
   dbLabel,
   dbShortTag,
   newConnectionTemplate,
@@ -30,6 +31,7 @@ interface ConnRuntime {
   expanded: boolean;
   databases: string[];
   expandedDbs: Set<string>;
+  expandedSchemas: Set<string>;
   tablesByDb: Map<string, TableMeta[]>;
 }
 
@@ -71,6 +73,17 @@ class RowCraftStudio {
   private statusEl!: HTMLElement;
   private mountedTabId: string | null = null;
 
+  private workspace: Record<string, unknown> = {};
+  private writes = Promise.resolve();
+
+  private saveWorkspace(key: string, value: unknown) {
+    if (value === null) delete this.workspace[key];
+    else this.workspace[key] = value;
+    const task = this.writes.then(() => invoke<void>("update_workspace", {key, value}));
+    this.writes = task.catch(err => this.setStatus(`工作区保存失败：${err}`, true));
+    return task;
+  }
+
   async init() {
     this.state = await invoke<AppPersistedState>("load_app_state");
     if (this.state.cell_h_align === "Auto") {
@@ -79,12 +92,26 @@ class RowCraftStudio {
     document.documentElement.dataset.theme = this.state.theme === "Dark" ? "dark" : "light";
     document.documentElement.dataset.align = this.state.cell_h_align;
 
+    let workspaceError = "";
+    try { this.workspace = await invoke("load_workspace"); }
+    catch (err) { workspaceError = String(err); }
     this.buildShell();
     this.renderRibbon();
     this.renderSidebar();
     this.renderTabsAndPane();
     this.renderInspector();
     this.renderStatusBar();
+    if (workspaceError) this.setStatus("工作区读取失败，已暂停受保护操作：" + workspaceError, true);
+
+    // Only restore text. Never auto-connect or execute a draft.
+    for (const [key, data] of Object.entries(this.workspace)) {
+      if (!key.startsWith("draft:")) continue;
+      const d = data as {connId:string; database:string; title:string; sql:string};
+      if (!d || typeof d.sql !== "string" || !this.findConn(d.connId)) continue;
+      this.activeConnId = d.connId;
+      this.activeDatabase = d.database;
+      this.openNewSqlTab(d.sql, d.title, key.slice(6));
+    }
 
     // Listen to Rust real-time streaming row progress
     await listen<TableLoadProgressPayload>("table-load-progress", (ev) => {
@@ -141,7 +168,7 @@ class RowCraftStudio {
   private getRuntime(id: string): ConnRuntime {
     let rt = this.runtime.get(id);
     if (!rt) {
-      rt = { connected: false, loading: false, expanded: false, databases: [], expandedDbs: new Set(), tablesByDb: new Map() };
+      rt = { connected: false, loading: false, expanded: false, databases: [], expandedDbs: new Set(), expandedSchemas: new Set(), tablesByDb: new Map() };
       this.runtime.set(id, rt);
     }
     return rt;
@@ -426,11 +453,12 @@ class RowCraftStudio {
         rt.databases.some(
           (db) =>
             db.toLowerCase().includes(q) ||
-            (rt.tablesByDb.get(db) ?? []).some((t) => t.name.toLowerCase().includes(q))
+            (rt.tablesByDb.get(db) ?? []).some((t) => t.name.toLowerCase().includes(q) || t.schema.toLowerCase().includes(q))
         );
       if (!connMatches) continue;
 
       const tagColor = resolveTagColor(conn.color_tag);
+      const tlsOn = conn.tls_mode && conn.tls_mode !== "Disable";
       const row = document.createElement("div");
       row.className = `nc-tree-row${this.activeConnId === conn.id ? " active" : ""}`;
       row.title = rt.connected
@@ -441,8 +469,9 @@ class RowCraftStudio {
         <span style="display:inline-flex;color:var(--text-muted)">${rt.expanded && rt.connected ? ICONS.chevronDown : ICONS.chevronRight}</span>
         <span class="nc-status-dot ${rt.loading ? "loading" : rt.connected ? "connected" : "idle"}"></span>
         <span class="nc-db-badge ${conn.kind}">${dbShortTag(conn.kind)}</span>
+        ${tlsOn ? `<span class="nc-tls-badge" title="TLS 加密模式: ${escapeHtml(conn.tls_mode!)}">TLS</span>` : ""}
         ${conn.ssh_enabled ? `<span class="nc-ssh-badge" title="SSH 隧道: ${escapeHtml(conn.ssh_username)}@${escapeHtml(conn.ssh_host)}:${conn.ssh_port} -> ${escapeHtml(conn.host)}:${conn.port}">SSH</span>` : ""}
-        <span class="label">${escapeHtml(conn.name)}</span>
+        <span class="label">${conn.read_only ? "【只读】" : ""}${this.workspace["production:" + conn.id] ? "【生产】" : ""}${escapeHtml(conn.name)}</span>
       `;
       // Safe-connect: ONLY double-click connects; single-click on already-connected toggles fold!
       row.onclick = () => {
@@ -507,8 +536,8 @@ class RowCraftStudio {
           if (dbExpanded && tables.length > 0) {
             const tblWrap = document.createElement("div");
             tblWrap.className = "nc-tree-children";
-            for (const t of tables) {
-              if (q && !t.name.toLowerCase().includes(q) && !db.toLowerCase().includes(q)) continue;
+
+            const mountTableRow = (parent: HTMLElement, t: TableMeta) => {
               const tRow = document.createElement("div");
               tRow.className = "nc-tree-row";
               tRow.title = `${t.schema}.${t.name}${t.comment ? `\n${t.comment}` : ""}`;
@@ -523,7 +552,78 @@ class RowCraftStudio {
                 e.preventDefault();
                 this.openTableContextMenu(e.clientX, e.clientY, conn, db, t);
               };
-              tblWrap.appendChild(tRow);
+              parent.appendChild(tRow);
+            };
+
+            if (conn.kind === "Postgres") {
+              // Group PostgreSQL tables cleanly by Schema (`public` first, then alphabetical)
+              const bySchema = new Map<string, TableMeta[]>();
+              for (const t of tables) {
+                const sch = t.schema || "public";
+                if (!bySchema.has(sch)) bySchema.set(sch, []);
+                bySchema.get(sch)!.push(t);
+              }
+              const schemaNames = Array.from(bySchema.keys()).sort((a, b) => {
+                if (a === "public") return -1;
+                if (b === "public") return 1;
+                return a.localeCompare(b);
+              });
+              // Auto-expand `public` (or the sole schema) on first view
+              if (schemaNames.length > 0) {
+                const autoSch = schemaNames.includes("public") ? "public" : schemaNames[0];
+                const autoKey = `${db}::${autoSch}`;
+                const anyTouched = schemaNames.some(
+                  (s) => rt.expandedSchemas.has(`${db}::${s}`) || rt.expandedSchemas.has(`!${db}::${s}`)
+                );
+                if (!anyTouched) rt.expandedSchemas.add(autoKey);
+              }
+
+              for (const sch of schemaNames) {
+                const sTables = bySchema.get(sch)!;
+                const matched = q
+                  ? sTables.filter(
+                      (t) =>
+                        t.name.toLowerCase().includes(q) ||
+                        sch.toLowerCase().includes(q) ||
+                        db.toLowerCase().includes(q)
+                    )
+                  : sTables;
+                if (matched.length === 0) continue;
+
+                const schKey = `${db}::${sch}`;
+                const schExpanded = q ? true : rt.expandedSchemas.has(schKey);
+                const schRow = document.createElement("div");
+                schRow.className = "nc-tree-row";
+                schRow.innerHTML = `
+                  <span style="display:inline-flex;color:var(--text-muted)">${schExpanded ? ICONS.chevronDown : ICONS.chevronRight}</span>
+                  <span class="nc-schema-tag">S</span>
+                  <span class="label">${escapeHtml(sch)}</span>
+                  <span class="count">${matched.length}</span>
+                `;
+                schRow.onclick = () => {
+                  if (rt.expandedSchemas.has(schKey)) {
+                    rt.expandedSchemas.delete(schKey);
+                    rt.expandedSchemas.add(`!${schKey}`);
+                  } else {
+                    rt.expandedSchemas.delete(`!${schKey}`);
+                    rt.expandedSchemas.add(schKey);
+                  }
+                  this.renderSidebar();
+                };
+                tblWrap.appendChild(schRow);
+
+                if (schExpanded) {
+                  const schChild = document.createElement("div");
+                  schChild.className = "nc-tree-children";
+                  for (const t of matched) mountTableRow(schChild, t);
+                  tblWrap.appendChild(schChild);
+                }
+              }
+            } else {
+              for (const t of tables) {
+                if (q && !t.name.toLowerCase().includes(q) && !db.toLowerCase().includes(q)) continue;
+                mountTableRow(tblWrap, t);
+              }
             }
             dbWrap.appendChild(tblWrap);
           }
@@ -542,16 +642,24 @@ class RowCraftStudio {
       ...(connected ? ([["关闭连接", () => void this.disconnectById(conn.id)]] as [string, () => void][]) : []),
       "sep",
       ["编辑连接", () => this.openConnectionModal(conn)],
-      ["复制连接", () => {
+      ["复制连接", async () => {
         const dup: ConnectionConfig = { ...conn, id: crypto.randomUUID(), name: `${conn.name} (副本)` };
+        if (this.workspace["production:" + conn.id]) {
+          try { await this.saveWorkspace("production:" + dup.id,true); } catch { return; }
+        }
         this.state.connections.push(dup);
         void this.persist();
         this.renderSidebar();
       }],
-      ["删除连接", () => {
+      ["删除连接", async () => {
         if (!window.confirm(`确定删除连接「${conn.name}」吗？`)) return;
-        void this.disconnectById(conn.id);
+        if (!await this.disconnectById(conn.id)) return;
         this.state.connections = this.state.connections.filter((c) => c.id !== conn.id);
+        for (const [k,v] of Object.entries(this.workspace)) {
+          if (k === "production:" + conn.id || (k.startsWith("draft:") && (v as {connId?:string})?.connId === conn.id)) {
+            void this.saveWorkspace(k,null);
+          }
+        }
         void this.persist();
         this.renderSidebar();
       }, true],
@@ -650,20 +758,21 @@ class RowCraftStudio {
 
   async disconnectById(connId: string) {
     const cfg = this.findConn(connId);
-    await invoke("close_connection", { connId }).catch(() => {});
+    if (!this.canCloseTables(this.tabs.filter(t => t.kind === "table" && t.ctrl.connId === connId))) return false;
     const rt = this.getRuntime(connId);
     rt.connected = false;
     rt.loading = false;
     rt.expanded = false;
     rt.databases = [];
     rt.expandedDbs.clear();
+    rt.expandedSchemas.clear();
     rt.tablesByDb.clear();
 
     this.tabs = this.tabs.filter((t) => {
       const match =
         (t.kind === "objects" && t.connId === connId) ||
         (t.kind !== "objects" && t.ctrl.connId === connId);
-      if (match && t.kind === "table") void invoke("close_table_tab", { tabId: t.tabId }).catch(() => {});
+      if (match) this.disposeTab(t, true);
       return !match;
     });
     if (this.activeTabIdx >= this.tabs.length) this.activeTabIdx = Math.max(0, this.tabs.length - 1);
@@ -677,7 +786,14 @@ class RowCraftStudio {
     this.renderRibbon();
     this.renderTabsAndPane();
     this.renderInspector();
+    try {
+      await invoke("close_connection", { connId });
+    } catch (err) {
+      this.setStatus(`本地标签已关闭，但断开连接失败：${err}`, true);
+      return false;
+    }
     this.setStatus(`已关闭连接「${cfg?.name ?? connId}」`);
+    return true;
   }
 
   async loadTablesForDb(connId: string, database: string) {
@@ -738,7 +854,10 @@ class RowCraftStudio {
     const tabId = crypto.randomUUID();
     const tblKey = `${connId}::${database}::${schema}::${table}`;
     const savedHidden = this.state.hidden_columns_by_table[tblKey] ?? [];
+    const layoutKey = "layout:" + JSON.stringify([connId,database,schema,table]);
     const ctrl = new TableGridController(tabId, connId, database, schema, table, savedHidden, {
+      layout: this.workspace[layoutKey] as GridLayout | undefined,
+      onLayout: layout => { void this.saveWorkspace(layoutKey, layout); },
       getConn: () => this.findConn(connId),
       getSearchMode: () => this.state.search_mode,
       getCellAlign: () => this.state.cell_h_align,
@@ -760,7 +879,7 @@ class RowCraftStudio {
         const cfg = this.findConn(connId);
         const savedRt = Math.max(0, resp.plan.naive_statement_count - resp.plan.batch_statement_count);
         this.setStatus(
-          `批量写入成功！${resp.plan.naive_statement_count} 行修改（更新 ${resp.plan.update_rows} / 新增 ${resp.plan.insert_rows} / 删除 ${resp.plan.delete_rows}）合并为 ${resp.plan.batch_statement_count} 条 SQL（节省 ${savedRt} 次往返），耗时 ${resp.elapsed_ms} ms`
+          `批量写入成功！${resp.plan.naive_statement_count} 行修改（更新 ${resp.plan.update_rows} / 新增 ${resp.plan.insert_rows} / 删除 ${resp.plan.delete_rows}）合并为 ${resp.plan.batch_statement_count} 条 SQL（节省 ${savedRt} 次往返），耗时 ${resp.elapsed_ms} ms · ${resp.refreshed_rows ? "仅刷新 " + resp.refreshed_rows.length + " 行" : "重新加载当前页"}`
         );
         if (cfg && resp.rollback_sql.length > 0) {
           const entry: OperationLogEntry = {
@@ -795,7 +914,7 @@ class RowCraftStudio {
     void ctrl.reload(true);
   }
 
-  openNewSqlTab(initialSql = "-- 输入 SQL 语句，按 Ctrl+Enter 或 F5 执行\nSELECT 1;\n", title?: string) {
+  openNewSqlTab(initialSql = "-- 输入 SQL 语句，按 Ctrl+Enter 或 F5 执行\nSELECT 1;\n", title?: string, restoreId?: string) {
     if (!this.activeConnId) return;
     const connId = this.activeConnId;
     const database = this.activeDatabase;
@@ -806,8 +925,11 @@ class RowCraftStudio {
       return;
     }
     const num = this.tabs.filter((t) => t.kind === "sql").length + 1;
-    const tabId = crypto.randomUUID();
-    const ctrl = new SqlEditorController(tabId, connId, database, title ?? `查询 ${num}`, initialSql, {
+    const tabId = restoreId ?? crypto.randomUUID();
+    const ctrl: SqlEditorController = new SqlEditorController(tabId, connId, database, title ?? `查询 ${num}`, initialSql, {
+      onDraft: sql => {
+        void this.saveWorkspace("draft:" + tabId, {connId, database, title: ctrl.title, sql});
+      },
       getConn: () => this.findConn(connId),
       getTheme: () => this.state.theme,
       getCellAlign: () => this.state.cell_h_align,
@@ -962,12 +1084,13 @@ class RowCraftStudio {
     this.renderActivePane();
   }
 
-  private disposeTab(tab: WorkspaceTab) {
+  private disposeTab(tab: WorkspaceTab, keepDraft = false) {
     if (tab.kind === "table") {
       tab.ctrl.unmount();
       void invoke("close_table_tab", { tabId: tab.tabId }).catch(() => {});
     } else if (tab.kind === "sql") {
       tab.ctrl.unmount();
+      if (!keepDraft) void this.saveWorkspace("draft:" + tab.tabId, null);
     } else if (tab.kind === "designer") {
       tab.ctrl.unmount();
     } else if (tab.kind === "redis") {
@@ -975,7 +1098,13 @@ class RowCraftStudio {
     }
   }
 
+  private canCloseTables(tabs: WorkspaceTab[]): boolean {
+    return canCloseGrids(tabs.flatMap(t => t.kind === "table" ? [t.ctrl] : []),
+      message => this.setStatus(message, true));
+  }
+
   private closeTabsByFilter(keepPredicate: (t: WorkspaceTab, i: number) => boolean) {
+    if (!this.canCloseTables(this.tabs.filter((t, i) => !keepPredicate(t, i)))) return;
     const activeId = this.tabs[this.activeTabIdx]?.tabId ?? null;
     const kept: WorkspaceTab[] = [];
     this.tabs.forEach((t, i) => {
@@ -1290,13 +1419,17 @@ class RowCraftStudio {
   // ===== CONNECTION MODAL (常规 | SSH 隧道 + 8 色块 + 自由取色器 + URI 导入) =====
   private openConnectionModal(existing: ConnectionConfig | null, defaultKind: DbKind = "Postgres") {
     const isEdit = existing !== null;
-    const draft: ConnectionConfig = existing ? { ...existing } : newConnectionTemplate(defaultKind);
-    let activeTab: "general" | "ssh" = "general";
+    const draft: ConnectionConfig = existing
+      ? { tls_mode: "Disable", tls_ca_cert: "", tls_accept_invalid_certs: false, ...existing }
+      : newConnectionTemplate(defaultKind);
+    let production = !!this.workspace["production:" + draft.id];
+    let activeTab: "general" | "tls" | "ssh" = "general";
 
     const backdrop = document.createElement("div");
     backdrop.className = "nc-backdrop";
 
     const renderModal = () => {
+      const tlsActive = draft.tls_mode && draft.tls_mode !== "Disable";
       backdrop.innerHTML = `
         <div class="nc-modal" style="width:520px">
           <div class="nc-modal-head">
@@ -1321,10 +1454,35 @@ class RowCraftStudio {
             ${draft.kind !== "Sqlite" ? `
               <div style="display:flex;gap:6px;border-bottom:1px solid var(--border);padding-bottom:6px">
                 <button class="btn btn-sm btn-ghost ${activeTab === "general" ? "active" : ""}" data-mt="general">常规</button>
+                ${draft.kind === "Postgres" || draft.kind === "MySql" ? `<button class="btn btn-sm btn-ghost ${activeTab === "tls" ? "active" : ""}" data-mt="tls">TLS / SSL${tlsActive ? " ●" : ""}</button>` : ""}
                 <button class="btn btn-sm btn-ghost ${activeTab === "ssh" ? "active" : ""}" data-mt="ssh">SSH 隧道${draft.ssh_enabled ? " ●" : ""}</button>
               </div>
             ` : ""}
-            ${activeTab === "ssh" && draft.kind !== "Sqlite" ? `
+            ${activeTab === "tls" && (draft.kind === "Postgres" || draft.kind === "MySql") ? `
+              <div class="nc-form-grid">
+                <span>TLS 模式:</span>
+                <select data-f="tls_mode">
+                  <option value="Disable" ${draft.tls_mode === "Disable" ? "selected" : ""}>禁用 (Disable)</option>
+                  <option value="Prefer" ${draft.tls_mode === "Prefer" ? "selected" : ""}>优先加密，失败回退 (Prefer)</option>
+                  <option value="Require" ${draft.tls_mode === "Require" ? "selected" : ""}>强制加密 (Require · 适用于大多数云库)</option>
+                  <option value="VerifyCa" ${draft.tls_mode === "VerifyCa" ? "selected" : ""}>校验 CA 证书 (Verify-CA)</option>
+                  <option value="VerifyFull" ${draft.tls_mode === "VerifyFull" ? "selected" : ""}>校验 CA 与主机名 (Verify-Full)</option>
+                </select>
+                <span>CA 证书 (可选):</span>
+                <div style="display:flex;gap:6px">
+                  <input data-f="tls_ca_cert" value="${escapeHtml(draft.tls_ca_cert ?? "")}" placeholder="留空则使用系统根证书" style="flex:1" ${!tlsActive ? "disabled" : ""} />
+                  <button class="btn btn-sm" data-pick-ca ${!tlsActive ? "disabled" : ""}>浏览...</button>
+                </div>
+                <span>自签名证书:</span>
+                <label style="display:flex;align-items:center;gap:6px;cursor:pointer;${!tlsActive ? "opacity:0.45;pointer-events:none" : ""}">
+                  <input type="checkbox" data-f="tls_accept_invalid_certs" ${draft.tls_accept_invalid_certs ? "checked" : ""} />
+                  <span>Require 模式下允许自签名证书</span>
+                </label>
+              </div>
+              <div style="background:var(--accent-soft);border-radius:6px;padding:6px 10px;font-size:11.5px;color:var(--accent)">
+                使用系统原生 Schannel TLS 加密通道，支持阿里云 RDS / AWS RDS / Supabase / Neon 等要求 SSL 的云数据库。
+              </div>
+            ` : activeTab === "ssh" && draft.kind !== "Sqlite" ? `
               <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
                 <input type="checkbox" data-f="ssh_enabled" ${draft.ssh_enabled ? "checked" : ""} />
                 <span>启用 SSH 隧道（通过跳板机加密转发访问内网数据库）</span>
@@ -1362,6 +1520,10 @@ class RowCraftStudio {
                     ? `<span>默认库 (0-15):</span><input type="number" min="0" max="15" data-f="redis_db" value="${draft.redis_db}" style="width:120px" />`
                     : `<span>初始数据库:</span><input data-f="database" value="${escapeHtml(draft.database)}" placeholder="${draft.kind === "Postgres" ? "postgres" : "可留空列出全部库"}" />`}
                 `}
+                <span>操作保护:</span><div>
+                  <label><input type="checkbox" data-f="read_only" ${draft.read_only ? "checked" : ""}> 只读（浏览及导出）</label>
+                  <label><input type="checkbox" data-f="production" ${production ? "checked" : ""}> 生产库 · 执行前确认</label>
+                </div>
                 <span>颜色标识:</span>
                 <div class="nc-swatches">
                   <span class="nc-swatch clear ${!draft.color_tag ? "active" : ""}" data-col="" title="无颜色">×</span>
@@ -1407,7 +1569,22 @@ class RowCraftStudio {
       bindField("ssh_password", (v) => { draft.ssh_password = v; });
       bindField("ssh_private_key", (v) => { draft.ssh_private_key = v; });
       bindField("ssh_passphrase", (v) => { draft.ssh_passphrase = v; });
+      bindField("tls_ca_cert", (v) => { draft.tls_ca_cert = v; });
 
+      const tlsSel = backdrop.querySelector<HTMLSelectElement>('[data-f="tls_mode"]');
+      if (tlsSel) tlsSel.onchange = () => { draft.tls_mode = tlsSel.value as TlsMode; renderModal(); };
+      const tlsInv = backdrop.querySelector<HTMLInputElement>('[data-f="tls_accept_invalid_certs"]');
+      if (tlsInv) tlsInv.onchange = () => { draft.tls_accept_invalid_certs = tlsInv.checked; };
+      const pickCa = backdrop.querySelector<HTMLElement>("[data-pick-ca]");
+      if (pickCa) pickCa.onclick = async () => {
+        const p = await invoke<string | null>("pick_tls_ca_file");
+        if (p) { draft.tls_ca_cert = p; renderModal(); }
+      };
+
+      const ro = backdrop.querySelector<HTMLInputElement>('[data-f="read_only"]');
+      if (ro) ro.onchange = () => { draft.read_only = ro.checked; };
+      const prod = backdrop.querySelector<HTMLInputElement>('[data-f="production"]');
+      if (prod) prod.onchange = () => { production = prod.checked; };
       const sshChk = backdrop.querySelector<HTMLInputElement>('[data-f="ssh_enabled"]');
       if (sshChk) sshChk.onchange = () => { draft.ssh_enabled = sshChk.checked; renderModal(); };
 
@@ -1420,7 +1597,7 @@ class RowCraftStudio {
         };
       });
       backdrop.querySelectorAll<HTMLButtonElement>("[data-mt]").forEach((b) => {
-        b.onclick = () => { activeTab = b.dataset.mt as "general" | "ssh"; renderModal(); };
+        b.onclick = () => { activeTab = b.dataset.mt as "general" | "tls" | "ssh"; renderModal(); };
       });
       backdrop.querySelectorAll<HTMLElement>("[data-col]").forEach((s) => {
         s.onclick = () => { draft.color_tag = s.dataset.col ?? ""; renderModal(); };
@@ -1469,6 +1646,9 @@ class RowCraftStudio {
         }
       };
       (backdrop.querySelector("[data-save]") as HTMLElement).onclick = async () => {
+        try {
+          await this.saveWorkspace("production:" + draft.id, production || null);
+        } catch { return; }
         const idx = this.state.connections.findIndex((c) => c.id === draft.id);
         if (idx >= 0) {
           this.state.connections[idx] = { ...draft };

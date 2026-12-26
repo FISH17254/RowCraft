@@ -19,6 +19,14 @@ pub fn format_table_ref(schema: &str, table: &str, kind: DbKind) -> String {
 pub fn format_sql_literal(val: &CellValue, col: Option<&ColumnInfo>, kind: DbKind) -> String {
     match val {
         CellValue::Null => "NULL".to_string(),
+        CellValue::Bytes(hex) => {
+            let clean: String = hex.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+            match kind {
+                DbKind::Postgres => format!("decode('{}', 'hex')", clean),
+                DbKind::MySql | DbKind::Sqlite => format!("X'{}'", clean),
+                DbKind::Redis => format!("'0x{}'", clean),
+            }
+        }
         CellValue::Text(s) => {
             if let Some(c) = col {
                 if c.is_boolean_type() {
@@ -52,6 +60,7 @@ fn pg_typed_literal(val: &CellValue, col: Option<&ColumnInfo>) -> String {
     let cast = col.map(|c| c.pg_cast_type()).unwrap_or_else(|| "text".to_string());
     match val {
         CellValue::Null => format!("NULL::{}", cast),
+        CellValue::Bytes(_) => format_sql_literal(val, col, DbKind::Postgres),
         _ => {
             let lit = format_sql_literal(val, col, DbKind::Postgres);
             format!("({})::{}", lit, cast)
@@ -228,14 +237,17 @@ fn compile_pg_batch_update(
         }
     }
 
-    // WHERE join clauses on PK
+    // WHERE join clauses on PK (use IS NOT DISTINCT FROM if any row has NULL in that locator column)
     let where_clauses: Vec<String> = pk_names
         .iter()
         .enumerate()
         .map(|(i, pk)| {
+            let has_null = rows.iter().any(|r| r.pk_values.get(i).is_some_and(|(_, v)| v.is_null()));
+            let op = if has_null { "IS NOT DISTINCT FROM" } else { "=" };
             format!(
-                "_t.{} = _v.\"__pk_{}\"",
+                "_t.{} {} _v.\"__pk_{}\"",
                 quote_ident(pk, DbKind::Postgres),
+                op,
                 i
             )
         })
@@ -295,7 +307,8 @@ fn compile_case_batch_update(
         ));
     }
 
-    let where_sql = if single_pk {
+    let any_pk_null = rows.iter().any(|r| r.pk_values.iter().any(|(_, v)| v.is_null()));
+    let where_sql = if single_pk && !any_pk_null {
         let pk_col = pk_names[0];
         let pk_info = col_map.get(pk_col).copied();
         let pk_lits: Vec<String> = rows
@@ -384,7 +397,8 @@ fn compile_batch_delete(
     if first.is_empty() {
         bail!("批量删除需要主键列");
     }
-    if first.len() == 1 {
+    let any_null = pk_rows.iter().any(|r| r.iter().any(|(_, v)| v.is_null()));
+    if first.len() == 1 && !any_null {
         let pk_name = &first[0].0;
         let pk_info = col_map.get(pk_name.as_str()).copied();
         let lits: Vec<String> = pk_rows
@@ -397,7 +411,7 @@ fn compile_batch_delete(
             quote_ident(pk_name, kind),
             lits.join(", ")
         ))
-    } else if matches!(kind, DbKind::Postgres | DbKind::MySql) {
+    } else if !any_null && matches!(kind, DbKind::Postgres | DbKind::MySql) {
         let pk_cols: Vec<String> = first.iter().map(|(k, _)| quote_ident(k, kind)).collect();
         let tuples: Vec<String> = pk_rows
             .iter()
