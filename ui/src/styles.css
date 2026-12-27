@@ -1531,7 +1531,7 @@ textarea {
   gap: 10px 12px;
   align-items: center;
 }
-.nc-form-grid input,
+.nc-form-grid input:not([type="checkbox"]):not([type="color"]),
 .nc-form-grid select {
   height: 28px;
   border: 1px solid var(--border);
@@ -1540,6 +1540,13 @@ textarea {
   background: var(--bg-panel);
   outline: none;
   width: 100%;
+}
+.nc-form-grid input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  flex-shrink: 0;
+  cursor: pointer;
 }
 .nc-form-grid input:focus,
 .nc-form-grid select:focus {

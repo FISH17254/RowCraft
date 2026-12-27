@@ -121,6 +121,7 @@ impl PgSession {
 
         let client = match cfg.tls_mode {
             TlsMode::Disable => {
+                pg_cfg.ssl_mode(tokio_postgres::config::SslMode::Disable);
                 let (c, connection) = pg_cfg.connect(NoTls).await.map_err(map_pg_err)?;
                 tokio::spawn(async move {
                     let _ = connection.await;
@@ -128,6 +129,7 @@ impl PgSession {
                 c
             }
             TlsMode::Prefer => {
+                pg_cfg.ssl_mode(tokio_postgres::config::SslMode::Prefer);
                 let tls = build_pg_tls_connector(cfg)?;
                 match pg_cfg.connect(tls).await {
                     Ok((c, connection)) => {
@@ -136,16 +138,20 @@ impl PgSession {
                         });
                         c
                     }
-                    Err(_) => {
+                    Err(e) if e.as_db_error().is_none() => {
+                        pg_cfg.ssl_mode(tokio_postgres::config::SslMode::Disable);
                         let (c, connection) = pg_cfg.connect(NoTls).await.map_err(map_pg_err)?;
                         tokio::spawn(async move {
                             let _ = connection.await;
                         });
                         c
                     }
+                    Err(e) => return Err(map_pg_err(e)),
                 }
             }
             TlsMode::Require | TlsMode::VerifyCa | TlsMode::VerifyFull => {
+                // Explicitly enforce SslMode::Require so tokio-postgres NEVER silently downgrades to plaintext!
+                pg_cfg.ssl_mode(tokio_postgres::config::SslMode::Require);
                 let tls = build_pg_tls_connector(cfg)?;
                 let (c, connection) = pg_cfg.connect(tls).await.map_err(map_pg_err)?;
                 tokio::spawn(async move {
