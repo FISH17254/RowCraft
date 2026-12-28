@@ -260,3 +260,135 @@ async fn sqlite_blob_lossless_cellvalue_bytes_and_uri_tls_parsing() {
     drop(db);
     std::fs::remove_file(path).unwrap();
 }
+
+#[tokio::test]
+async fn column_level_conflict_allows_unrelated_updates_and_force_overwrite() {
+    let path = std::env::temp_dir().join(format!("rc-col-conflict-{}.db", uuid::Uuid::new_v4()));
+    let mut cfg = ConnectionConfig::new_template(DbKind::Sqlite);
+    cfg.file_path = path.to_string_lossy().into();
+    let db = SqliteConn::open(&cfg.file_path).unwrap();
+    db.execute_single(
+        "CREATE TABLE orders(oid INTEGER PRIMARY KEY, dock_status INT, process TEXT, update_time TEXT)",
+    )
+    .unwrap();
+    db.execute_single("INSERT INTO orders VALUES(101, 1, '43%', '17:25:30'), (102, 1, '48%', '17:25:30')")
+        .unwrap();
+
+    let (detail, rs, _) = db
+        .fetch_table_page("orders", &[], "all", "", SearchMode::Exact, Some("oid"), false, 1, 10)
+        .unwrap();
+    let cache = CachedTabData {
+        page_id: uuid::Uuid::new_v4(),
+        sort_index: 0,
+        filter_sql: None,
+        custom_filter: false,
+        detail: detail.clone(),
+        rows: rs.rows.clone(),
+        origin: Default::default(),
+    };
+
+    // Simulate background worker updating unrelated columns `process` & `update_time` on oid=101
+    db.execute_single("UPDATE orders SET process='78%', update_time='17:34:05' WHERE oid=101")
+        .unwrap();
+
+    // User only edits `dock_status` -> 0 on oid=101: MUST SUCCEED without false conflict!
+    let batch1 = BatchChangeSet {
+        schema: detail.schema.clone(),
+        table: detail.table_name.clone(),
+        columns: detail.columns.clone(),
+        inserts: vec![],
+        deletes: vec![],
+        updates: vec![RowUpdateEntry {
+            pk_values: vec![("oid".into(), CellValue::Text("101".into()))],
+            changes: BTreeMap::from([("dock_status".into(), CellValue::Text("0".into()))]),
+        }],
+    };
+    let dirty1 = [(0, 1, CellValue::Text("0".into()))];
+    let chk1 = checks(cfg.kind, &batch1, &cache, &dirty1, &[]).unwrap();
+    let (_, _, readback1) = apply(&cfg, "", &batch1, chk1).await.unwrap();
+    let rb = readback1.unwrap();
+    assert_eq!(rb.len(), 1);
+    assert_eq!(rb[0][1].as_display(), "0", "dock_status updated");
+    assert_eq!(rb[0][2].as_display(), "78%", "readback brings back fresh background process");
+    assert_eq!(rb[0][3].as_display(), "17:34:05", "readback brings back fresh update_time");
+
+    // Now simulate another session modifying the SAME column `dock_status` on oid=102 (1 -> 2)
+    db.execute_single("UPDATE orders SET dock_status=2 WHERE oid=102").unwrap();
+    let batch2 = BatchChangeSet {
+        schema: detail.schema.clone(),
+        table: detail.table_name.clone(),
+        columns: detail.columns.clone(),
+        inserts: vec![],
+        deletes: vec![],
+        updates: vec![RowUpdateEntry {
+            pk_values: vec![("oid".into(), CellValue::Text("102".into()))],
+            changes: BTreeMap::from([("dock_status".into(), CellValue::Text("0".into()))]),
+        }],
+    };
+    let dirty2 = [(1, 1, CellValue::Text("0".into()))];
+    let chk2 = checks(cfg.kind, &batch2, &cache, &dirty2, &[]).unwrap();
+    let err = apply(&cfg, "", &batch2, chk2).await.unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("并发冲突"), "{msg}");
+    assert!(msg.contains("oid=102"), "must report row PK: {msg}");
+    assert!(msg.contains("dock_status"), "must report exact conflicting column: {msg}");
+    assert!(msg.contains("1") && msg.contains("2"), "must report old/new values: {msg}");
+
+    // Force overwrite succeeds cleanly and applies user's value!
+    let chk2_force = checks(cfg.kind, &batch2, &cache, &dirty2, &[]).unwrap();
+    let (_, _, rb2) = apply_with_options(&cfg, "", &batch2, chk2_force, true)
+        .await
+        .unwrap();
+    assert_eq!(rb2.unwrap()[0][1].as_display(), "0");
+    assert_eq!(
+        db.execute_single("SELECT dock_status FROM orders WHERE oid=102")
+            .unwrap()
+            .rows[0][0]
+            .as_display(),
+        "0"
+    );
+
+    // Deleting a row whose unrelated column changed MUST still be guarded by strict full-row check!
+    let del_batch = BatchChangeSet {
+        schema: detail.schema.clone(),
+        table: detail.table_name.clone(),
+        columns: detail.columns.clone(),
+        inserts: vec![],
+        deletes: vec![vec![("oid".into(), CellValue::Text("101".into()))]],
+        updates: vec![],
+    };
+    let chk_del = checks(cfg.kind, &del_batch, &cache, &[], &[0]).unwrap();
+    let del_err = apply(&cfg, "", &del_batch, chk_del).await.unwrap_err();
+    assert!(del_err.to_string().contains("并发冲突"), "{del_err}");
+
+    // PostgreSQL bytea normalization matches fetch_table_page
+    let pg_cols = vec![
+        ColumnInfo {
+            name: "id".into(),
+            data_type: "bigint".into(),
+            nullable: false,
+            default_value: None,
+            is_primary_key: true,
+            is_auto_increment: false,
+            comment: String::new(),
+        },
+        ColumnInfo {
+            name: "raw_data".into(),
+            data_type: "bytea".into(),
+            nullable: true,
+            default_value: None,
+            is_primary_key: false,
+            is_auto_increment: false,
+            comment: String::new(),
+        },
+    ];
+    let mut pg_rows = vec![vec![
+        CellValue::Text("1".into()),
+        CellValue::Text("\\x89504E47".into()),
+    ]];
+    normalize_driver_rows(DbKind::Postgres, &pg_cols, &mut pg_rows);
+    assert_eq!(pg_rows[0][1], CellValue::Bytes("89504e47".into()));
+
+    drop(db);
+    std::fs::remove_file(path).unwrap();
+}

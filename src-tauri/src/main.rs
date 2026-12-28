@@ -629,8 +629,10 @@ async fn apply_table_batch(
     changes: BatchChangeSet,
     deleted_row_indices: Vec<usize>,
     dirty_cells_list: Vec<(usize, usize, CellValue)>,
+    force_overwrite: Option<bool>,
     backend: State<'_, Arc<AppBackendState>>,
 ) -> Result<BatchApplyResponse, String> {
+    let force = force_overwrite.unwrap_or(false);
     workspace::authorize(&cfg, &format!("{} / {}：更新 {}，删除 {}，新增 {}",database,changes.table,changes.updates.len(),changes.deletes.len(),changes.inserts.len())).await?;
     let mut checks = Vec::new();
     let page_id;
@@ -832,10 +834,10 @@ async fn apply_table_batch(
     let resolved = backend.resolve_cfg(&cfg).await.map_err(|e|e.to_string())?;
     let res = if matches!(cfg.kind, DbKind::Sqlite) {
         tokio::task::spawn_blocking(move || {
-            tauri::async_runtime::block_on(guarded::apply(&resolved, &database, &changes, checks))
+            tauri::async_runtime::block_on(guarded::apply_with_options(&resolved, &database, &changes, checks, force))
         }).await.map_err(|e|e.to_string())?
     } else {
-        guarded::apply(&resolved, &database, &changes, checks).await
+        guarded::apply_with_options(&resolved, &database, &changes, checks, force).await
     };
     let (plan, elapsed_ms, readback) = res.map_err(|e| e.to_string())?;
     let refreshed_rows = if let Some(rows) = readback {

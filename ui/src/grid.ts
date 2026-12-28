@@ -2387,7 +2387,7 @@ export class TableGridController {
     this.renderFooter();
   }
 
-  async commitBatchToDb() {
+  async commitBatchToDb(forceOverwrite = false) {
     if (this.busy) return;
     this.commitInlineEdit();
     const cfg = this.cb.getConn();
@@ -2425,6 +2425,7 @@ export class TableGridController {
         changes,
         deletedRowIndices: Array.from(this.deletedRows),
         dirtyCellsList: dirtyList,
+        forceOverwrite,
       });
       committed = true;
       if (resp.refreshed_rows?.length && resp.refreshed_rows.length === changes.updates.length &&
@@ -2454,11 +2455,66 @@ export class TableGridController {
       this.renderVisibleRows();
       this.renderFooter();
     } catch (err) {
-      this.cb.onStatus(committed ? `已写入，界面更新失败，请刷新：${err}` : `批量写入失败: ${err}`, true);
+      const msg = String(err);
+      if (!committed && !forceOverwrite && msg.includes("并发冲突")) {
+        this.saving = false;
+        this.syncBusy();
+        this.openConflictModal(msg);
+        this.cb.onStatus("检测到字段并发冲突，未提交本批次，请在弹窗中选择处理方式", true);
+        return;
+      }
+      this.cb.onStatus(committed ? `已写入，界面更新失败，请刷新：${msg}` : `批量写入失败: ${msg}`, true);
     } finally {
       this.saving = false;
       this.syncBusy();
     }
+  }
+
+  private openConflictModal(conflictMsg: string) {
+    const lines = conflictMsg.split(/\r?\n/).filter((l) => l.trim().length > 0);
+    const headline = lines[0] ?? "并发冲突：检测到目标字段已被其他会话修改。";
+    const details = lines.slice(1);
+    const backdrop = document.createElement("div");
+    backdrop.className = "nc-backdrop";
+    backdrop.innerHTML = `
+      <div class="nc-modal" style="width:580px;max-width:92vw">
+        <div class="nc-modal-head">
+          <span style="color:var(--danger);font-weight:600">⚠ 检测到字段并发冲突</span>
+          <button class="nc-icon-btn" data-x>✕</button>
+        </div>
+        <div class="nc-modal-body" style="display:flex;flex-direction:column;gap:10px">
+          <div style="font-size:12.5px;color:var(--text-primary);line-height:1.5">${escapeHtml(headline)}</div>
+          ${
+            details.length > 0
+              ? `<pre class="nc-ddl-pre" style="max-height:240px;overflow:auto;white-space:pre-wrap;word-break:break-all;margin:0">${escapeHtml(details.join("\n"))}</pre>`
+              : ""
+          }
+          <div style="font-size:11.5px;color:var(--text-muted);line-height:1.5">
+            • 仅校验您实际修改的列（无关列的后台更新已自动忽略）；<br/>
+            • 可选择保留当前修改、放弃修改并刷新最新数据，或强制以您的修改覆盖库中当前值。
+          </div>
+        </div>
+        <div class="nc-modal-foot" style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+          <button class="btn" data-discard-refresh>放弃修改并刷新</button>
+          <div style="display:flex;gap:8px">
+            <button class="btn" data-x>关闭（保留修改）</button>
+            <button class="btn btn-danger" data-force>强制覆盖提交</button>
+          </div>
+        </div>
+      </div>
+    `;
+    const close = () => backdrop.remove();
+    backdrop.querySelectorAll("[data-x]").forEach((el) => ((el as HTMLElement).onclick = close));
+    (backdrop.querySelector("[data-discard-refresh]") as HTMLElement).onclick = () => {
+      close();
+      this.clearPendingEdits();
+      void this.reload(false, true);
+    };
+    (backdrop.querySelector("[data-force]") as HTMLElement).onclick = () => {
+      close();
+      void this.commitBatchToDb(true);
+    };
+    document.body.appendChild(backdrop);
   }
 
   private renderFooter() {
